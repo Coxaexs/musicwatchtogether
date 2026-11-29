@@ -825,18 +825,21 @@ def render_arrays(out_audio, in_audio, plan_):
     return _limit(mixed).astype(np.float32)
 
 
-def render(out_source, in_source, plan_, filters=None):
+def render(out_source, in_source, plan_, filters=None, out_filters=None, in_filters=None):
     """Decode both sides of the plan and render the overlap as s16le bytes.
 
     Pass the player's own filter chain (e.g. loudnorm) as `filters` so the
-    transition sits at the same level as the songs around it.
+    transition sits at the same level as the songs around it; `out_filters` /
+    `in_filters` are added for one side only (a song's own level, lufs.filters_for).
     """
     length = plan_["length"]
+    out_chain = [*(filters or []), *(out_filters or [])] or None
+    in_chain = [*(filters or []), *(in_filters or [])] or None
     out_audio = decode(out_source, plan_["out_at"], length,
-                       filters=filters, preroll=6.0)
+                       filters=out_chain, preroll=6.0)
     # atempo shortens the output, so ask for `length` seconds of output.
     in_audio = decode(in_source, plan_["in_at"], length,
-                      atempo=plan_["stretch"], filters=filters, preroll=6.0)
+                      atempo=plan_["stretch"], filters=in_chain, preroll=6.0)
     n = int(round(length * SR))
     out_audio = np.pad(out_audio, ((0, max(0, n - len(out_audio))), (0, 0)))[:n]
     in_audio = np.pad(in_audio, ((0, max(0, n - len(in_audio))), (0, 0)))[:n]
