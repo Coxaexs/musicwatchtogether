@@ -37,6 +37,9 @@ MAX_POINTS = 64
 
 _lock = threading.Lock()
 _data = None
+_mtime = None
+_checked = 0.0
+RECHECK = 15.0
 
 
 def clean(spec):
@@ -116,8 +119,19 @@ def song_id(info):
 
 
 def _load():
-    global _data
-    if _data is None:
+    global _data, _mtime, _checked
+    now = time.monotonic()
+    if _data is not None and now - _checked < RECHECK:
+        return _data
+    _checked = now
+    try:
+        mtime = os.path.getmtime(FILE)
+    except OSError:
+        if _data is None:
+            _data = {}
+        _mtime = None
+        return _data
+    if _data is None or mtime != _mtime:
         try:
             with open(FILE, encoding="utf-8") as f:
                 loaded = json.load(f)
@@ -127,14 +141,20 @@ def _load():
         except (OSError, ValueError):
             logger.warning("dj_mixes.json could not be read; starting without saved mixes", exc_info=True)
             _data = {}
+        _mtime = mtime
     return _data
 
 
 def _save():
+    global _mtime
     tmp = FILE + ".part"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(_data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, FILE)
+    try:
+        _mtime = os.path.getmtime(FILE)
+    except OSError:
+        pass
 
 
 def _pair(out_info, in_info):

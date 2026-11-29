@@ -1453,14 +1453,15 @@ class DJEngine:
                                  drums=1 - _smooth((p - 0.7) / 0.2))
         elif style == "drum_bridge":
             # Keys clash, so the melodies never overlap: the new drums come in
-            # under the old song, the old music and vocal leave, the bass
-            # swaps on the halfway downbeat, then the new music and vocal.
+            # under the old song, the old music ducks right up to the halfway
+            # bass swap, and the new music comes in immediately after so the
+            # bridge stays full without leaving a volume hole.
             self.xfader = _xfader_toward(side, 0.5 * _smooth(p / 0.06) + 0.5 * _smooth((p - 0.9) / 0.1))
             swap = _smooth((p - 0.48) / 0.04)
-            inn.stem_gain.update(drums=_smooth(p / 0.2), bass=swap,
-                                 other=_smooth((p - 0.55) / 0.2), vocals=_smooth((p - 0.8) / 0.15))
-            out.stem_gain.update(other=1 - _smooth((p - 0.2) / 0.28), vocals=1 - _smooth((p - 0.15) / 0.3),
-                                 bass=1 - swap, drums=1 - _smooth((p - 0.65) / 0.25))
+            inn.stem_gain.update(drums=_smooth(p / 0.18), bass=swap,
+                                 other=_smooth((p - 0.48) / 0.16), vocals=_smooth((p - 0.72) / 0.16))
+            out.stem_gain.update(other=1 - _smooth((p - 0.30) / 0.18), vocals=1 - _smooth((p - 0.22) / 0.24),
+                                 bass=1 - swap, drums=1 - _smooth((p - 0.62) / 0.22))
         elif style == "acapella":
             # The old song's vocal rides on over the new song's instrumental,
             # then the new vocal takes over at the end.

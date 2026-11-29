@@ -609,6 +609,22 @@ class Plan:
 
 DROP_STYLES = ("loop_roll", "echo", "cut", "top")
 
+#: Minimum kick-to-beat steadiness (from beatgrid.refine) required for long beat-matched overlaps.
+#: Live/breathing tracks sit below this and sound much better with clean drops/echo/filter cuts.
+GRID_STEADY_MIN = 3.5
+
+
+def steady_grid(deck):
+    """Whether `deck` keeps a steady enough tempo for long beat-matched blends."""
+    meta = getattr(deck, "meta", None) or {}
+    steady = meta.get("grid_steady")
+    if steady is not None:
+        return float(steady) >= GRID_STEADY_MIN
+    conf = meta.get("bpm_confidence")
+    if conf is not None and float(conf) < 0.15:
+        return False
+    return True
+
 
 def choose_style(out, inn, so, si, last_styles, rng=random, vibe="club"):
     """A style from the repertoire, from compatibility, energy, stems and vibe."""
@@ -617,11 +633,12 @@ def choose_style(out, inn, so, si, last_styles, rng=random, vibe="club"):
     gap = abs(math.log(ratio)) if ratio else 1.0
     keys_ok = mixer.key_distance(out.meta.get("camelot"), inn.meta.get("camelot")) <= 1
     both_stems = out.has_stems and inn.has_stems
+    both_steady = steady_grid(out) and steady_grid(inn)
     e_out = out.meta.get("energy") or 0.5
     e_in = inn.meta.get("energy") or 0.5
     options = []
-    if gap > TEMPO_RIDE:
-        options = [("echo", 3), ("loop_roll", 2), ("spinback", 1), ("brake", 1)]
+    if gap > TEMPO_RIDE or not both_steady:
+        options = [("echo", 3), ("loop_roll", 2), ("filter", 2), ("spinback", 1), ("brake", 1)]
         if e_in > e_out + 0.15:
             options = [("loop_roll", 4), ("echo", 2), ("cut", 1)]
     elif not keys_ok:
@@ -952,10 +969,32 @@ def predicted_drop(script, beats, prof_out, prof_in, start_beat, cue_beat):
     return min(0.0, 20 * math.log10(max(worst, 1e-6) / reference))
 
 
+#: Reject stem transitions whose predicted quietest beat drops further than this (dB) below the outgoing song.
+MAX_PREDICTED_DROP = -7.5
+
+
 def loudness_score(drop):
-    """Score for a predicted dip: nothing down to -6 dB (a build is meant to thin
-    out), then a little per dB; real holes are rejected before this."""
-    return 0.08 * min(0.0, drop + 6.0)
+    """Score for a predicted dip: smooth down to -3 dB, then penalized per dB; real holes are rejected before this."""
+    return 0.18 * min(0.0, drop + 3.0)
+
+
+def level_jump_penalty(prof_out, prof_in, start_beat, cue_beat, overlap_beats, out_trim=0.0, in_trim=0.0):
+    """Penalty (≤ 0) when the incoming song's landing section is far quieter or louder than the outgoing song's
+    section before the mix (> 4 dB difference after deck trim)."""
+    if not prof_out or not prof_in:
+        return 0.0
+    raw_o, raw_i = prof_out["raw"]["mix"], prof_in["raw"]["mix"]
+    before = raw_o[max(0, (start_beat - PHRASE) * 2):start_beat * 2]
+    land = (cue_beat + overlap_beats) * 2
+    after = raw_i[max(0, land):land + PHRASE * 2]
+    if not len(before) or not len(after):
+        return 0.0
+    ref_o = float(np.median(before)) * (10 ** (out_trim / 20))
+    ref_i = float(np.median(after)) * (10 ** (in_trim / 20))
+    if ref_o <= 1e-6 or ref_i <= 1e-6:
+        return 0.0
+    jump = abs(20 * math.log10(ref_i / ref_o))
+    return -0.12 * max(0.0, jump - 4.0)
 
 
 def dj_script_at(script, beat):
@@ -1071,10 +1110,10 @@ def classic_script(style, beats):
                   f(0.55, 0.2, in_other=1.0, in_piano=1.0), f(0.68, 0.15, out_guitar=0.0),
                   f(0.84, 0.08, in_guitar=1.0), f(0.85, 0.12, in_vocals=1.0), f(0.9, 0.1, xf=1.0)]
     elif style == "drum_bridge":
-        frames = [f(0, 0.06, xf=0.5), f(0, 0.2, in_drums=1.0), f(0.15, 0.3, out_vocals=0.0),
-                  f(0.2, 0.28, out_other=0.0), f(0.48, 0.04, in_bass=1.0, out_bass=0.0),
-                  f(0.55, 0.2, in_other=1.0), f(0.65, 0.25, out_drums=0.0),
-                  f(0.8, 0.15, in_vocals=1.0), f(0.9, 0.1, xf=1.0)]
+        frames = [f(0, 0.06, xf=0.5), f(0, 0.18, in_drums=1.0), f(0.22, 0.24, out_vocals=0.0),
+                  f(0.30, 0.18, out_other=0.0), f(0.48, 0.04, in_bass=1.0, out_bass=0.0),
+                  f(0.48, 0.16, in_other=1.0), f(0.62, 0.22, out_drums=0.0),
+                  f(0.72, 0.16, in_vocals=1.0), f(0.9, 0.1, xf=1.0)]
     else:
         return None
     return sorted(frames, key=lambda frame: frame["at"])
@@ -1087,31 +1126,35 @@ def dj_refill_below():
 
 def borrow_script(clash, riff_part):
     """A borrowed groove over one phrase: parts of two other songs from the loop
-    crate (loops.py) carry the mix.
+    crate (loops.py) carry the mix without leaving a volume hole.
 
       beat 0   a drum groove from another song takes over the old song's drums
-      beat 8   the old song's bass and music leave: its vocal rides the borrowed
-               drums and a borrowed riff (guitar, piano or bass) in its key
-      beat 16  the new song's drums take over from the borrowed ones
-      beat 24  the new bass and music come in, the riff makes way, the new
-               vocal comes in and the new song lands on the next phrase
+      beat 7   the old song's music ducks slightly to make room for the borrowed riff
+      beat 15  bass and drums swap cleanly to the new song (no empty gap); the new
+               song's music ramps in smoothly over beats 16..24
+      beat 28  the new vocal comes in and the new song lands whole on beat 31
 
-    With clashing keys the riff is in the new song's key, so it waits for the
-    old vocal to go (beat 16) and the old vocal sings over the drums alone.
+    With clashing keys the old vocal leaves before the halfway swap (beats 13..15)
+    and the borrowed riff enters at beat 16 in the new song's key.
     Returns (keyframes, beats, drum gains, riff gains): gains are (beat, level)
     points from the routine's start.
     """
-    frames = [_frame(0, 1, xf=0.5, out_drums=0.0), _frame(7, 1, out_bass=0.0, out_other=0.0)]
+    frames = [_frame(0, 1, xf=0.5, out_drums=0.0), _frame(7, 2, out_other=0.45)]
     if clash:
-        frames += [_frame(13, 2, out_vocals=0.0), _frame(15, 1, in_drums=1.0)]
+        frames += [_frame(13, 2, out_vocals=0.0),
+                   _frame(15, 1, out_bass=0.0, out_other=0.0, in_drums=1.0, in_bass=1.0),
+                   _frame(16, 6, in_other=0.75)]
     else:
-        frames += [_frame(15, 1, out_vocals=0.0, in_drums=1.0)]
-    frames += [_frame(23, 1, in_bass=1.0), _frame(24, 4, in_other=1.0), _frame(29, 2, in_vocals=1.0),
+        frames += [_frame(15, 1, out_bass=0.0, out_other=0.0, in_drums=1.0, in_bass=1.0),
+                   _frame(16, 6, in_other=0.75),
+                   _frame(22, 2, out_vocals=0.0)]
+    frames += [_frame(24, 3, in_other=1.0), _frame(28, 2, in_vocals=1.0),
                _frame(31, 1, xf=1.0)]
     drums = [(-0.25, 0.0), (0.25, 1.0), (15.0, 1.0), (16.0, 0.0)]
     riff_in = 16 if clash else 8
     if riff_part == "bass":
-        riff = [(riff_in - 0.25, 0.0), (riff_in, 1.0), (23.0, 1.0), (24.0, 0.0)]
+        riff = [(riff_in - 0.25, 0.0), (riff_in, 1.0), (15.0 if not clash else 23.0, 1.0),
+                (16.0 if not clash else 24.0, 0.0)]
     else:
         riff = [(riff_in - 0.5, 0.0), (riff_in, 0.9), (24.0, 0.9), (28.0, 0.35), (30.0, 0.0)]
     return sorted(frames, key=lambda frame: frame["at"]), PHRASE + 2, drums, riff
@@ -1212,11 +1255,11 @@ TOP_PLAYED = 1.5
 
 TASTE = {
     "chill": {"trade": 0.85, "tease": 0.5, "mashup": 1.2, "stem_swap": 1.3, "acapella": 1.0,
-              "drum_bridge": 1.0, "guitar_ride": 1.25, "drop": 0.12, "blend": 1.0, "borrow": 0.9},
-    "club": {"trade": 1.15, "tease": 1.1, "mashup": 1.0, "stem_swap": 0.95, "acapella": 0.9,
-             "drum_bridge": 1.0, "guitar_ride": 1.0, "drop": 0.75, "blend": 0.7, "borrow": 1.15},
-    "hype": {"trade": 1.0, "tease": 1.45, "mashup": 0.9, "stem_swap": 0.8, "acapella": 0.85,
-             "drum_bridge": 1.0, "guitar_ride": 0.85, "drop": 1.25, "blend": 0.5, "borrow": 1.05},
+              "drum_bridge": 1.0, "guitar_ride": 1.25, "drop": 0.12, "blend": 1.0, "borrow": 0.75},
+    "club": {"trade": 1.15, "tease": 1.1, "mashup": 1.0, "stem_swap": 1.05, "acapella": 0.9,
+             "drum_bridge": 0.95, "guitar_ride": 1.0, "drop": 0.75, "blend": 0.7, "borrow": 0.8},
+    "hype": {"trade": 1.0, "tease": 1.45, "mashup": 0.9, "stem_swap": 0.85, "acapella": 0.85,
+             "drum_bridge": 0.95, "guitar_ride": 0.85, "drop": 1.25, "blend": 0.5, "borrow": 0.85},
 }
 
 
@@ -1260,12 +1303,15 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
     gap = abs(math.log(ratio)) if ratio else 1.0
     if gap > TEMPO_RIDE:
         return None                      # the classic drops handle a tempo cliff
+    both_steady = steady_grid(out) and steady_grid(inn)
     keys = mixer.key_distance(out.meta.get("camelot"), inn.meta.get("camelot"))
     clash = keys > 1
     lift = (inn.meta.get("energy") or 0.5) - (out.meta.get("energy") or 0.5)
     hooks = find_hooks(out, so)
     top_hook = hooks[0]["score"] if hooks else 1.0
     prof_out, prof_in = beat_profile(out), beat_profile(inn)
+    out_trim = float(getattr(out, "trim", 0.0) or 0.0)
+    in_trim = float(getattr(inn, "trim", 0.0) or 0.0)
     P = PHRASE
     count = len(so["phrases"])
     first_big = so["big"][0] if so["big"] else so["entry"]
@@ -1276,7 +1322,7 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
     exclude = {d for d in (_digest(out), _digest(inn)) if d}
     energy = ((out.meta.get("energy") or 0.5) + (inn.meta.get("energy") or 0.5)) / 2
     try:
-        borrowed_drums = loop_crate.pick(("drums",), out.live_bpm(), None, energy, exclude, rng)
+        borrowed_drums = loop_crate.pick(("drums",), out.live_bpm(), None, energy, exclude, rng) if both_steady else None
     except Exception:
         logger.debug("Loop crate unavailable", exc_info=True)
         borrowed_drums = None
@@ -1292,6 +1338,7 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
             # FOLLOW LYRICS: not mid-sentence where the old vocal goes, nor where the new song comes in.
             score -= LYRIC_COST * mid_line(lyrics_out, out.time_of_beat((start + overlap) * P))
             score -= LYRIC_COST_IN * mid_line(lyrics_in, inn.time_of_beat(cue * P))
+        score += level_jump_penalty(prof_out, prof_in, start * P, cue * P, overlap * P, out_trim, in_trim)
         score += 0.35 if on_big else -0.3
         score -= 0.12 * abs(start + overlap - ideal_end)
         if move in last_styles[-2:]:
@@ -1305,7 +1352,7 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
         cue, _ = _landing(si, landing)
         beats = STYLES[move][1]
         drop = predicted_drop(classic_script(move, beats), beats, prof_out, prof_in, start * P, cue * P)
-        if drop > -14:
+        if drop > MAX_PREDICTED_DROP:
             consider(move, start, overlap, landing, base + loudness_score(drop), why)
 
     for start in range(earliest, count):
@@ -1313,63 +1360,69 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
         # How much the old song actually sings: in the phrase it starts on, and the next.
         sing0 = vocal_coverage(prof_out, b0, b0 + P)
         sing1 = vocal_coverage(prof_out, b0 + P, b0 + 2 * P)
-        if not clash:
-            # Back and forth. The build into the landing goes a cappella on a hook.
-            build_hook = _hook_in(hooks, b0 + 2 * P + 8, b0 + 3 * P - 6)
-            hook_bonus = 0.45 * (build_hook["score"] / top_hook) if build_hook else -0.1
-            cue, _ = _landing(si, 3)
-            music_in = si["phrases"][cue + 1]["energy"] if cue + 1 < len(si["phrases"]) else 0.0
-            trade = None
-            if sing1 >= 0.45 and music_in >= 0.35:
-                trade = ("out", 1.4 + 0.7 * sing1 + 0.4 * music_in,
-                         "back and forth: the old vocal rides the new music, the old song comes back, "
-                         "then builds into the new one's chorus")
+        if both_steady:
+            if not clash:
+                # Back and forth. The build into the landing goes a cappella on a hook.
+                build_hook = _hook_in(hooks, b0 + 2 * P + 8, b0 + 3 * P - 6)
+                hook_bonus = 0.45 * (build_hook["score"] / top_hook) if build_hook else -0.1
+                cue, _ = _landing(si, 3)
+                music_in = si["phrases"][cue + 1]["energy"] if cue + 1 < len(si["phrases"]) else 0.0
+                trade = None
+                if sing1 >= 0.45 and music_in >= 0.35:
+                    trade = ("out", 1.4 + 0.7 * sing1 + 0.4 * music_in,
+                             "back and forth: the old vocal rides the new music, the old song comes back, "
+                             "then builds into the new one's chorus")
+                else:
+                    sing_in = vocal_coverage(prof_in, (cue + 1) * P, (cue + 2) * P)
+                    if sing_in >= 0.45:
+                        trade = ("in", 1.3 + 0.7 * sing_in,
+                                 "back and forth: the new vocal rides the old song's music, the old song "
+                                 "comes back, then builds into the new one's chorus")
+                if trade:
+                    variant, base, why = trade
+                    acappella_at = (build_hook["beat"] - b0) // 4 * 4 if build_hook else None
+                    script = trade_script(variant, acappella_at)
+                    drop = predicted_drop(*script, prof_out, prof_in, b0, cue * P)
+                    if drop > MAX_PREDICTED_DROP:
+                        consider("trade", start, 3, 3, base + hook_bonus + loudness_score(drop), why,
+                                 variant=variant, hook=build_hook, script=script)
+                classic("mashup", start, 2, 2, 1.0 + 0.9 * (sing0 + sing1) / 2,
+                        "mashup: the old vocal over the new instrumental")
+                classic("acapella", start, 1, 1, 0.8 + 0.9 * sing0, "the old vocal a cappella over the new song")
+                classic("stem_swap", start, 1, 1, 1.0 + 0.6 * (1 - sing0),
+                        "stem swap: the parts change hands one by one")
+                riff = _guitar(so, start)
+                if riff >= GUITAR_RIDE_MIN and sing0 < 0.35:
+                    classic("guitar_ride", start, 1, 1, 1.0 + 1.2 * riff - 0.6 * sing0,
+                            "guitar ride: the old guitar carries on over the new drums and bass")
             else:
-                sing_in = vocal_coverage(prof_in, (cue + 1) * P, (cue + 2) * P)
-                if sing_in >= 0.45:
-                    trade = ("in", 1.3 + 0.7 * sing_in,
-                             "back and forth: the new vocal rides the old song's music, the old song "
-                             "comes back, then builds into the new one's chorus")
-            if trade:
-                variant, base, why = trade
-                acappella_at = (build_hook["beat"] - b0) // 4 * 4 if build_hook else None
-                script = trade_script(variant, acappella_at)
+                classic("drum_bridge", start, 1, 1, 1.2, "keys clash: only the drums overlap")
+            if borrowed_drums is not None:
+                parts = _riff_parts(out, inn, so, si, start)
+                riff = loop_crate.pick(parts, out.live_bpm(), inn.meta.get("camelot") if clash else out.meta.get("camelot"),
+                                       energy, exclude | {borrowed_drums["loop"]["digest"]}, rng,
+                                       keys_also=None if clash else inn.meta.get("camelot"))
+                if riff is not None:
+                    cue, _ = _landing(si, 1)
+                    bscript = borrow_script(clash, riff["loop"]["part"])
+                    drop = predicted_drop(bscript[0], bscript[1], prof_out, prof_in, b0, cue * P)
+                    if drop > MAX_PREDICTED_DROP:
+                        consider("borrow", start, 1, 1,
+                                 0.9 + 0.35 * sing0 + 0.15 * (riff["loop"].get("score", 2) - 2) + loudness_score(drop),
+                                 f"borrowed groove: drums from {borrowed_drums['loop'].get('title')}, "
+                                 f"{riff['loop']['part']} from {riff['loop'].get('title')}",
+                                 drums=borrowed_drums, riff=riff, script=bscript)
+            tease_hook = _hook_in(hooks, b0 + 8, b0 + P - 6)
+            if tease_hook:
+                cue, _ = _landing(si, 1)
+                script = tease_script(clash, (tease_hook["beat"] - b0) // 4 * 4)
                 drop = predicted_drop(*script, prof_out, prof_in, b0, cue * P)
-                if drop > -14:
-                    consider("trade", start, 3, 3, base + hook_bonus + loudness_score(drop), why,
-                             variant=variant, hook=build_hook, script=script)
-            classic("mashup", start, 2, 2, 1.0 + 0.9 * (sing0 + sing1) / 2,
-                    "mashup: the old vocal over the new instrumental")
-            classic("acapella", start, 1, 1, 0.8 + 0.9 * sing0, "the old vocal a cappella over the new song")
-            classic("stem_swap", start, 1, 1, 1.0 + 0.6 * (1 - sing0),
-                    "stem swap: the parts change hands one by one")
-            riff = _guitar(so, start)
-            if riff >= GUITAR_RIDE_MIN and sing0 < 0.35:
-                classic("guitar_ride", start, 1, 1, 1.0 + 1.2 * riff - 0.6 * sing0,
-                        "guitar ride: the old guitar carries on over the new drums and bass")
-        else:
-            classic("drum_bridge", start, 1, 1, 1.4, "keys clash: only the drums overlap")
-        if borrowed_drums is not None:
-            parts = _riff_parts(out, inn, so, si, start)
-            riff = loop_crate.pick(parts, out.live_bpm(), inn.meta.get("camelot") if clash else out.meta.get("camelot"),
-                                   energy, exclude | {borrowed_drums["loop"]["digest"]}, rng,
-                                   keys_also=None if clash else inn.meta.get("camelot"))
-            if riff is not None:
-                consider("borrow", start, 1, 1, 1.15 + 0.35 * sing0 + 0.15 * (riff["loop"].get("score", 2) - 2),
-                         f"borrowed groove: drums from {borrowed_drums['loop'].get('title')}, "
-                         f"{riff['loop']['part']} from {riff['loop'].get('title')}",
-                         drums=borrowed_drums, riff=riff, script=borrow_script(clash, riff["loop"]["part"]))
-        tease_hook = _hook_in(hooks, b0 + 8, b0 + P - 6)
-        if tease_hook:
-            cue, _ = _landing(si, 1)
-            script = tease_script(clash, (tease_hook["beat"] - b0) // 4 * 4)
-            drop = predicted_drop(*script, prof_out, prof_in, b0, cue * P)
-            if drop > -14:
-                consider("tease", start, 1, 1,
-                         1.2 + 0.9 * tease_hook["score"] / top_hook + (0.2 if clash else 0.0) + loudness_score(drop),
-                         "hook tease: the old song's hook loops over the new drums, then the drop",
-                         hook=tease_hook, script=script)
-        if lift > 0.15 or vibe == "hype":
+                if drop > MAX_PREDICTED_DROP:
+                    consider("tease", start, 1, 1,
+                             1.2 + 0.9 * tease_hook["score"] / top_hook + (0.2 if clash else 0.0) + loudness_score(drop),
+                             "hook tease: the old song's hook loops over the new drums, then the drop",
+                             hook=tease_hook, script=script)
+        if lift > 0.15 or vibe == "hype" or not both_steady:
             consider("loop_roll", start, 0, 0, 0.5 + 1.5 * max(0.0, lift), "loop roll into the new song's big moment")
     opening = cold_open(inn) if getattr(inn, "top", True) else None
     if opening:
