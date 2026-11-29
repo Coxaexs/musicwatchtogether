@@ -37,6 +37,7 @@ import config
 import dj
 import huddle
 import melody
+import lufs
 import mixer
 from loop_watchdog import LoopWatchdog
 import stems
@@ -155,6 +156,8 @@ class RoomAudioTrack(MediaStreamTrack):
         self._url = None
         self.track_id = None
         self._filters = []
+        #: Level for the song playing (lufs.filters_for), spliced into every decoder for it.
+        self._gain = []
         self._mix = None
         # Seconds into the source that the decoder has delivered so far.
         self._start_pos = 0.0
@@ -186,7 +189,10 @@ class RoomAudioTrack(MediaStreamTrack):
         duration_seconds: float = 0,
         settings: dict | None = None,
         track_id: str | None = None,
+        gain_url: str | None = None,
     ):
+        """gain_url: the song's own file when `url` is something else for it (the karaoke
+        instrumental), so both play at the song's measured level."""
         self._volume = max(0.0, min(1.0, volume / 100))
         async with self._process_lock:
             await self._stop_process()
@@ -199,7 +205,8 @@ class RoomAudioTrack(MediaStreamTrack):
             if paused or not url:
                 return
             settings = settings or {}
-            filters = self._base_filters(settings)
+            self._gain = lufs.filters_for(gain_url or url)
+            filters = self._with_gain(self._base_filters(settings), self._gain)
             # With AutoMix the mixer renders the transition; the old
             # fade-out/fade-in only applies to the plain crossfade setting.
             fade = 0 if settings.get("automix") else int(settings.get("crossfade_seconds") or 0)
@@ -219,6 +226,14 @@ class RoomAudioTrack(MediaStreamTrack):
                 self._process.pid,
             )
             self._reader_task = asyncio.create_task(self._pump_frames())
+
+    @staticmethod
+    def _with_gain(filters: list, gain: list) -> list:
+        """Put the song's level after the preset (so a bass boost is limited too), before the resampler."""
+        if not gain:
+            return list(filters)
+        at = next((i for i, f in enumerate(filters) if f.startswith("aresample")), len(filters))
+        return [*filters[:at], *gain, *filters[at:]]
 
     @staticmethod
     def _base_filters(settings: dict) -> list:
@@ -333,8 +348,10 @@ class RoomAudioTrack(MediaStreamTrack):
                     self._url = mix["next_url"]
                     self.track_id = mix["next_track_id"]
                     self._start_pos = self._src_pos = mix["next_resume"]
+                    self._gain = mix.get("next_gain") or []
                     replacement = await self._spawn(
-                        mix["next_url"], mix["next_resume"], self._filters)
+                        mix["next_url"], mix["next_resume"],
+                        self._with_gain(self._filters, self._gain))
                     self._process = replacement
                     asyncio.create_task(self._kill(process))
                     logger.info("AutoMix: transition into %s (pid %s)",
@@ -564,6 +581,7 @@ class RoomPublisher:
             float(track.get("duration") or 0),
             settings,
             track_id,
+            gain_url=str(track.get("audioUrl") or ""),
         )
         self._maybe_plan(player, settings)
 
@@ -715,7 +733,11 @@ class RoomPublisher:
             if not plan:
                 return
             loop = asyncio.get_running_loop()
-            segment = await loop.run_in_executor(None, mixer.render, out_url, in_url, plan)
+            # Each side at its own measured level, the same as the songs around the blend.
+            out_gain, in_gain = lufs.filters_for(out_url), lufs.filters_for(in_url)
+            segment = await loop.run_in_executor(
+                None, lambda: mixer.render(out_url, in_url, plan,
+                                           out_filters=out_gain, in_filters=in_gain))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -736,7 +758,7 @@ class RoomPublisher:
 
         self.source.set_mix({
             "url": out_url, "out_at": plan["out_at"], "segment": segment,
-            "next_url": in_url, "next_resume": plan["in_resume_at"],
+            "next_url": in_url, "next_resume": plan["in_resume_at"], "next_gain": in_gain,
             "next_track_id": upcoming["id"], "on_start": on_start,
         })
         logger.info("AutoMix: %s (%s bars) %r -> %r at %.1fs",

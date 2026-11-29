@@ -81,3 +81,7 @@ youtube-cookies.txt
 loops/
 radio_bags.json
 stems_cache_frames.json
+
+# ---- Oracle prep results (huddle scripts/oracle-prep/prep_sync.py) ----
+music_lufs.json
+music_clusters.json
