@@ -30,6 +30,7 @@ from aiortc import (
     RTCSessionDescription,
 )
 from aiortc.contrib.media import MediaRelay
+from aiortc.exceptions import InvalidStateError
 from aiortc.sdp import candidate_from_sdp
 
 import club
@@ -126,6 +127,45 @@ def _host_addresses(use_ipv4: bool, use_ipv6: bool) -> list[str]:
 
 # aioice resolves this module global each time it gathers candidates.
 aioice.ice.get_host_addresses = _host_addresses
+
+
+_send_stun = aioice.ice.StunProtocol.send_stun
+
+
+def _send_stun_while_open(self, message, addr):
+    """Drop STUN sends on a socket that has already closed.
+
+    When a listener leaves mid-handshake, aioice closes the socket but a check's
+    retry timer still fires and sends on it. That raised inside a timer callback
+    nobody could catch ("Exception in callback Transaction.__retry()", 39 times
+    in Nov 2026). Dropped, the check simply times out as it would have anyway.
+    """
+    transport = getattr(self, "transport", None)
+    if transport is None or transport.is_closing():
+        return
+    _send_stun(self, message, addr)
+
+
+aioice.ice.StunProtocol.send_stun = _send_stun_while_open
+
+
+_pc_connect = RTCPeerConnection._RTCPeerConnection__connect
+
+
+async def _pc_connect_or_give_up(self):
+    """aiortc starts this as a task nobody awaits. When ICE fails or the call is
+    closed before it finishes, it raised "RTCIceTransport is closed" into the void
+    ("Task exception was never retrieved"). The failed or closed state already
+    tells the room to reconnect, so this is only noted."""
+    try:
+        await _pc_connect(self)
+    except InvalidStateError as error:
+        if self.connectionState not in ("failed", "closed") and "is closed" not in str(error):
+            raise
+        logger.debug("WebRTC connect stopped: the call had failed or closed (%s)", error)
+
+
+RTCPeerConnection._RTCPeerConnection__connect = _pc_connect_or_give_up
 
 
 def _api_url(path: str) -> str:

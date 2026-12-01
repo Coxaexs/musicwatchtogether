@@ -311,6 +311,25 @@ _stem_requests = {}
 _stem_queue = None
 STEMS_PIN = 'stems-playlist'
 
+#: Errors no retry will fix: the video itself can't be fetched from here.
+_PERMANENT_STEM_ERRORS = ('age-restricted', 'confirm your age', 'private video', 'video is unavailable',
+                          'has been removed', 'not available in your country', 'members-only', 'members only')
+#: How long background requests (stem mixes, every 10 min) leave a failed song alone. Someone asking
+#: for the song still tries at once. Before this, an age-restricted song a mix borrowed was fetched
+#: from YouTube again every 10 minutes (65 times in Nov 2026).
+STEM_RETRY_AFTER = {'permanent': 7 * 86400, 'other': 3600}
+#: track key -> (when it failed, whether the error was permanent)
+_stem_failures = {}
+
+
+def _stem_retry_waits(key):
+    """True while a background request should not queue this failed song again."""
+    failed = _stem_failures.get(key)
+    if not failed:
+        return False
+    when, permanent = failed
+    return time.time() - when < STEM_RETRY_AFTER['permanent' if permanent else 'other']
+
 
 async def _stem_worker():
     while True:
@@ -324,10 +343,14 @@ async def _stem_worker():
             # songs a stem mix borrowed do.
             await _prepare_entry(entry, pin_reason=STEMS_PIN, background=background)
             _stem_requests.pop(key, None)
+            _stem_failures.pop(key, None)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning(f"Could not separate {entry.get('title')!r}: {error}")
+            permanent = any(words in str(error).lower() for words in _PERMANENT_STEM_ERRORS)
+            logger.warning(f"Could not separate {entry.get('title')!r}: {error}"
+                           + (" (background requests leave it alone for a week)" if permanent else ""))
+            _stem_failures[key] = (time.time(), permanent)
             if request:
                 request['status'] = 'failed'
         finally:
@@ -350,6 +373,8 @@ def request_stems(entries, background=False):
             continue
         current = _stem_requests.get(keys[1])
         if current and current['status'] != 'failed':
+            continue
+        if background and _stem_retry_waits(keys[1]):
             continue
         _stem_requests[keys[1]] = {'title': entry.get('title') or 'Unknown', 'status': 'queued'}
         _stem_queue.put_nowait((entry, background))

@@ -19,6 +19,8 @@ import json
 import random
 import logging
 import logging.handlers
+import atexit
+import queue
 import glob
 import math
 import threading
@@ -39,16 +41,25 @@ DATA_DIR = os.getenv("DATA_DIR") or BOT_DIR
 MUSICS_FOLDER = os.path.join(DATA_DIR, 'musics')
 TEMP_DOWNLOAD_FOLDER = os.path.join(tempfile.gettempdir(), 'musicbot-downloads')
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.handlers.RotatingFileHandler(
-            os.path.join(DATA_DIR, 'musicbot.log'), maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
-        ),
-        logging.StreamHandler()
-    ]
-)
+# Log lines are written by a background thread, never on the event loop. Writing them in place
+# froze the loop that sends room audio whenever the hard disk was busy: a single log write
+# stalled it for up to 19 s (93 stalls in Nov 2026, more than any other cause).
+_log_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+_log_outputs = [
+    logging.handlers.RotatingFileHandler(
+        os.path.join(DATA_DIR, 'musicbot.log'), maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
+    ),
+    logging.StreamHandler(),
+]
+for _handler in _log_outputs:
+    _handler.setFormatter(_log_format)
+_log_queue = queue.SimpleQueue()
+_log_listener = logging.handlers.QueueListener(_log_queue, *_log_outputs, respect_handler_level=True)
+_log_listener.start()
+atexit.register(_log_listener.stop)
+_log_handoff = logging.handlers.QueueHandler(_log_queue)
+_log_handoff.setFormatter(logging.Formatter("%(message)s"))   # the writer thread adds time, name and level
+logging.basicConfig(level=logging.INFO, handlers=[_log_handoff])
 logger = logging.getLogger('MusicBot')
 STATE_DB_FILE = os.path.join(DATA_DIR, 'musicbot.sqlite3')
 state_store = SQLiteDocumentStore(STATE_DB_FILE, logger)
@@ -5593,7 +5604,7 @@ class MusicCog(commands.Cog):
             break
 
         if result:
-            save_json(cache_path, result, logger)
+            await asyncio.to_thread(save_json, cache_path, result, logger)   # its fsync stalled room audio
             misses.pop(cache_path, None)
         elif not unreachable:
             # Only a real "lrclib has nothing" counts; a timeout is not a miss
@@ -7583,7 +7594,8 @@ class MusicCog(commands.Cog):
                 serialized = json.dumps(state, ensure_ascii=False, sort_keys=True)
                 if serialized == self._last_saved_state:
                     continue
-                save_json(self.STATE_FILE, state, logger)
+                # In a thread: its fsync on the busy hard disk stalled room audio.
+                await asyncio.to_thread(save_json, self.STATE_FILE, state, logger)
                 self._last_saved_state = serialized
             except asyncio.CancelledError:
                 return

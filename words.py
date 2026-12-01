@@ -296,7 +296,7 @@ def want_twin(keys, lines, title=None, duration=None):
 def available(urls):
     """Which of these track URLs have word-timed lyrics to show: their own (aligned, not just heard by
     Whisper) or a twin's. For Hoffle's music search, which marks them. One read of the stems index."""
-    tracks = stems.load_index()["tracks"]
+    tracks = stems.index_for_reading()["tracks"]
     out = set()
     for url in urls:
         found = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", str(url or ""))

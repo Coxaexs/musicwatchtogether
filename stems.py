@@ -275,6 +275,11 @@ def stem_frames(digest):
         raise FileNotFoundError(digest)
     if path.endswith(".npy"):
         return np.load(path, mmap_mode="r").shape[1]
+    # The DJ asks this on the event loop that sends room audio: ffprobe only once per file.
+    return _frames_of(digest, path, os.path.getsize(path))
+
+
+def _probe_frames(path):
     out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
                           "stream=duration_ts", "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30)
     return int(out.stdout.strip())
@@ -339,12 +344,43 @@ def load_index():
     return data
 
 
+_index_memo = (None, None, None, 0.0)    # (index path, file stamp, parsed index, when the stamp was checked)
+
+
+def index_for_reading():
+    """The stems index for lookups, parsed again only when the file changed (checked every 2 s).
+
+    The DJ looks songs up while it picks the next one, on the event loop that sends room audio,
+    and parsing the whole index (430 KB) each time stalled it. Callers must not change what they
+    get back; writers use load_index() under _index_lock.
+    """
+    global _index_memo
+    path = _index_file()
+    memo_path, stamp, data, checked = _index_memo
+    if memo_path != path:
+        data = None
+    now = time.monotonic()
+    if data is not None and now - checked < 2:
+        return data
+    try:
+        st = os.stat(path)
+        current = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        current = None
+    if data is None or current is None or current != stamp:
+        data = load_index()
+    _index_memo = (path, current, data, now)
+    return data
+
+
 def _save_index(data):
+    global _index_memo
     os.makedirs(CACHE_DIR, exist_ok=True)
     tmp = _index_file() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, _index_file())
+    _index_memo = (None, None, None, 0.0)
 
 
 def remember(keys, digest, title=None):
@@ -361,7 +397,7 @@ def remember(keys, digest, title=None):
 
 def lookup(keys):
     """Hash of a song whose stems are on disk, from any of its track keys."""
-    tracks = load_index()["tracks"]
+    tracks = index_for_reading()["tracks"]
     for key in keys or ():
         entry = tracks.get(key) if key else None
         if entry and has_stems(entry["hash"]):
@@ -402,7 +438,7 @@ def pin(digest, reason):
 
 
 def pinned():
-    return set(load_index()["pins"])
+    return set(index_for_reading()["pins"])
 
 
 _library_cache = (None, [])
@@ -431,7 +467,7 @@ def _frames_of(digest, path, size):
         known = _frames_memo.get(path)
     if known and known[0] == size:
         return known[1]
-    frames = stem_frames(digest)
+    frames = _probe_frames(path) if not path.endswith(".npy") else stem_frames(digest)
     with _frames_lock:
         _frames_memo[path] = [size, frames]
         _frames_dirty = True
