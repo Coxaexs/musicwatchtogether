@@ -28,6 +28,7 @@ import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
+import albums
 import config
 import dj
 import mixer
@@ -4302,6 +4303,10 @@ class MusicCog(commands.Cog):
                 )
                 songs_added.append(song)
             
+            # Deezer album link (what /album and the web player's album search hand out)
+            elif query and albums.album_id(query):
+                _album, songs_added = await self.album_collection(query, interaction.user)
+
             # Spotify URL
             elif query and ('spotify.com' in query or 'spotify:' in query):
                 # Check if it's a playlist or album (these need API credentials)
@@ -4528,6 +4533,72 @@ class MusicCog(commands.Cog):
             app_commands.Choice(name=name[:100], value=name[:100])
             for name in suggestions
         ]
+
+    @app_commands.command(name="album", description="Find an album by name and queue all of it, in album order")
+    @app_commands.describe(
+        album="Album name (pick from the list, or type it and the best match is used)",
+        next="Play it right after the current song instead of at the end of the queue"
+    )
+    async def album(self, interaction: discord.Interaction, album: str, next: bool = False):
+        await interaction.response.defer()
+        if not await self.ensure_voice(interaction):
+            return
+        player = self.get_player(interaction.guild)
+        player.last_message_channel = interaction.channel
+        try:
+            ref = album
+            if not albums.album_id(ref):
+                found = await albums.search_albums(album, limit=1, years=False)
+                if not found:
+                    await interaction.followup.send(f"❌ No album found for **{album[:100]}**.")
+                    return
+                ref = found[0]['url']
+            payload, songs = await self.album_collection(ref, interaction.user)
+            if next:
+                for song in reversed(songs):
+                    song.play_next = True
+                    player.queue.appendleft(song)
+            else:
+                player.queue.extend(songs)
+
+            vc = interaction.guild.voice_client
+            started = False
+            if vc and not vc.is_playing() and not vc.is_paused() and not player._play_next_running:
+                await player.play_next()
+                started = bool(player.current)
+            embed = discord.Embed(
+                title="💿 Album " + ("playing" if started else "next" if next else "added to the queue"),
+                description=f"**{payload['name']}**" + (f" — {payload['artist']}" if payload.get('artist') else ""),
+                color=discord.Color.green()
+            )
+            embed.add_field(name="Songs", value=str(len(songs)), inline=True)
+            if payload.get('year'):
+                embed.add_field(name="Year", value=str(payload['year']), inline=True)
+            if payload.get('cover'):
+                embed.set_thumbnail(url=payload['cover'])
+            await interaction.followup.send(embed=embed)
+        except albums.AlbumError as e:
+            await interaction.followup.send(f"❌ Album search is not answering right now ({e}). Try again in a moment.")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Error: {str(e)}")
+            logger.error(f"Album command failed: {e}", exc_info=True)
+
+    @album.autocomplete('album')
+    async def album_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if len(current.strip()) < 2:
+            return []
+        try:
+            found = await asyncio.wait_for(albums.search_albums(current, limit=10, years=False), timeout=2.5)
+        except Exception:
+            return []
+        choices = []
+        for item in found:
+            label = f"{item['title']} — {item['artist']}"
+            details = ', '.join(part for part in (str(item['year'] or ''), f"{item['tracks']} songs" if item['tracks'] else '') if part)
+            if details:
+                label = f"{label} ({details})"
+            choices.append(app_commands.Choice(name=label[:100], value=item['url']))
+        return choices
 
     def _pick_search_entry(self, query: str, entries: list) -> Optional[dict]:
         """Pick the best search result, avoiding accidental TV episodes / 10-hour loops.
@@ -4770,6 +4841,7 @@ class MusicCog(commands.Cog):
                 continue
             album_images = (track.get('album') or {}).get('images') or []
             normalized.append({
+                'name': title,
                 'title': f'{title} — {artists}' if artists else title,
                 'search_query': f'{title} {artists}'.strip(),
                 'artists': artist_names,
@@ -4791,6 +4863,10 @@ class MusicCog(commands.Cog):
         payload = await loop.run_in_executor(
             None, lambda: self._blocking_spotify_collection(url, limit)
         )
+        return payload, self._collection_songs(payload, requester)
+
+    def _collection_songs(self, payload: dict, requester) -> list[Song]:
+        """Lazy queue entries (found on YouTube as they come up), in the collection's order."""
         songs = []
         for track in payload['tracks']:
             duration_ms = track.get('duration_ms')
@@ -4804,12 +4880,25 @@ class MusicCog(commands.Cog):
                 thumbnail=track.get('thumbnail'),
                 artist=', '.join(track.get('artists') or []) or None,
             ))
+        return songs
+
+    async def album_collection(self, ref: str, requester, limit: int = albums.MAX_TRACKS) -> tuple[dict, list[Song]]:
+        """A whole album from a Deezer or Spotify album link, every song in album order."""
+        identifier = albums.album_id(ref)
+        if identifier:
+            payload = await albums.fetch_album(identifier, limit)
+            return payload, self._collection_songs(payload, requester)
+        payload, songs = await self.spotify_collection(ref, requester, limit=limit)
+        if payload['kind'] != 'album':
+            raise ValueError('That link is not an album.')
         return payload, songs
 
     async def process_spotify_playlist_fast(self, url: str, requester: discord.Member) -> tuple[list[Song], int]:
         """Resolve a Spotify collection to lazy YouTube-search queue entries."""
         try:
-            payload, songs = await self.spotify_collection(url, requester, limit=50)
+            # An album is one piece of music: all of it, not just the first 50.
+            is_album = bool(re.search(r'album', str(url), re.IGNORECASE))
+            payload, songs = await self.spotify_collection(url, requester, limit=200 if is_album else 50)
             logger.info("Loaded Spotify %s %s (%s/%s tracks)",
                         payload['kind'], payload['name'], len(songs), payload['total'])
             return songs, payload['total']

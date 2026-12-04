@@ -33,6 +33,7 @@ from aiohttp import web
 import club
 import config
 import dj
+import albums
 import huddle
 import mixer
 import songlib
@@ -761,7 +762,8 @@ def _image_dimensions(image, extension):
 HOFFLE_BOT_PATHS = re.compile(
     r'^/api/(?:'
     r'admin/(?:huddle-link|watch-ticket|watch-command|musixmatch)'
-    r'|huddle/(?:resolve|search)'
+    r'|huddle/(?:resolve|search|album)'
+    r'|albums'
     r'|lyrics/(?:search|candidates|pick|ask-musixmatch)'
     r'|words'
     r'|library/(?:songs|delete)'
@@ -776,6 +778,7 @@ class WebUI:
         self.playlist_lock = None
         self._musixmatch = None
         self._search_cache = {}
+        self._album_cache = {}
 
     def _playlist_lock(self):
         if self.playlist_lock is None:
@@ -1937,6 +1940,27 @@ class WebUI:
             query = (body.get('query') or '').strip()
             if not query:
                 return web.json_response({'error': 'empty query'}, status=400)
+            if albums.album_id(query) or re.search(r'spotify\.com/(?:intl-[a-z]+/)?album/|^spotify:album:', query):
+                # A whole album in album order, as one action (plain /play keeps only the first song).
+                try:
+                    payload, _songs = await self.cog.album_collection(query, self.bot.user)
+                    entries = [{'title': track.get('name') or track['title'],
+                                'url': f"spotify:search:{track['search_query']}",
+                                'artist': ', '.join(track.get('artists') or []),
+                                'thumbnail': track.get('thumbnail'),
+                                'duration': (track['duration_ms'] // 1000) if track.get('duration_ms') else None}
+                               for track in payload['tracks']]
+                    state = await huddle.play_many(
+                        requested, entries, payload['name'], cover=payload.get('cover'),
+                        next_up=bool(body.get('next')))
+                except KeyError:
+                    raise web.HTTPNotFound(text='huddle room not found')
+                except (albums.AlbumError, ValueError) as error:
+                    return web.json_response({'error': str(error)}, status=502)
+                except RuntimeError as error:
+                    return web.json_response({'error': str(error)}, status=502)
+                return web.json_response({
+                    'ok': True, 'added': len(entries), 'first_title': payload['name'], 'state': state})
             try:
                 state = await huddle.play(requested, query)
             except KeyError:
@@ -1966,7 +1990,9 @@ class WebUI:
         requester = self._acting_member(request, guild)
         songs = []
         try:
-            if 'spotify.com' in query or query.startswith('spotify:'):
+            if albums.album_id(query):
+                _album, songs = await cog.album_collection(query, requester)
+            elif 'spotify.com' in query or query.startswith('spotify:'):
                 if 'playlist' in query or 'album' in query:
                     songs, _total = await cog.process_spotify_playlist_fast(query, requester)
                 else:
@@ -2039,7 +2065,9 @@ class WebUI:
         requester = guild.me
         songs = []
         try:
-            if 'spotify.com' in query or query.startswith('spotify:'):
+            if albums.album_id(query):
+                _album, songs = await self.cog.album_collection(query, requester)
+            elif 'spotify.com' in query or query.startswith('spotify:'):
                 if 'playlist' in query or 'album' in query:
                     songs, _total = await self.cog.process_spotify_playlist_fast(
                         query, requester)
@@ -2710,6 +2738,67 @@ class WebUI:
         await asyncio.to_thread(save_json, path, pick, logger)
         return web.json_response(self._picked_json(pick))
 
+    async def api_albums(self, request):
+        """Albums matching a name, for Hoffle's player and this page's search.
+
+        Each carries `url`, a link /play (api_play, api_huddle_resolve) and
+        /api/huddle/album expand to the whole album in album order.  Answers
+        are kept ten minutes."""
+        query = re.sub(r'\s+', ' ', request.query.get('q') or '').strip()[:200]
+        if not query:
+            return web.json_response({'results': []})
+        key = query.casefold()
+        cached = self._album_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 600:
+            return web.json_response({'results': cached[1]})
+        try:
+            # Hoffle shows songs and albums together: a slow catalogue must not hold up the songs.
+            results = await asyncio.wait_for(albums.search_albums(query), timeout=6)
+        except (albums.AlbumError, asyncio.TimeoutError) as error:
+            logger.warning('Album search failed for %r: %s', query, error)
+            return web.json_response(
+                {'error': 'Album search is not answering right now. Try again in a moment.'}, status=502)
+        if len(self._album_cache) > 200:
+            self._album_cache.clear()
+        self._album_cache[key] = (time.monotonic(), results)
+        return web.json_response({'results': results})
+
+    async def api_huddle_album(self, request):
+        """Every song of one album, in album order, as queue placeholders.
+
+        `ref` is a Deezer album link or id ("deezer:<id>"), or a Spotify album
+        link.  Hoffle queues these at once and the bot finds the audio of each
+        as it comes up, like a saved playlist, so a 30-song album costs one
+        request."""
+        ref = (request.query.get('ref') or '').strip()
+        if not ref:
+            return web.json_response({'error': 'empty album'}, status=400)
+        try:
+            payload, songs = await self.cog.album_collection(ref, self.bot.user)
+        except albums.AlbumError as error:
+            logger.warning('Album lookup failed for %r: %s', ref, error)
+            return web.json_response({'error': str(error)}, status=502)
+        except (ValueError, RuntimeError) as error:
+            return web.json_response({'error': str(error)}, status=400)
+        except Exception as error:
+            logger.error('Album lookup failed for %r: %s', ref, error, exc_info=True)
+            return web.json_response({'error': 'Could not load that album.'}, status=500)
+        tracks = [{
+            'title': track.get('name') or track['title'],
+            'artist': ', '.join(track.get('artists') or []),
+            'duration': round(track['duration_ms'] / 1000) if track.get('duration_ms') else None,
+            'thumbnail': track.get('thumbnail'),
+            'query': track['search_query'],
+        } for track in payload['tracks']]
+        return web.json_response({
+            'name': payload['name'],
+            'artist': payload.get('artist') or '',
+            'cover': payload.get('cover'),
+            'year': payload.get('year'),
+            'total': payload['total'],
+            'tracks': tracks,
+        })
+
     async def api_huddle_search(self, request):
         """Several YouTube matches for Hoffle's music player search.
 
@@ -3252,6 +3341,8 @@ async def start_web_server(bot):
     app.router.add_post('/api/guilds/{guild_id}/play', ui.api_play)
     app.router.add_post('/api/huddle/resolve', ui.api_huddle_resolve)
     app.router.add_get('/api/huddle/search', ui.api_huddle_search)
+    app.router.add_get('/api/huddle/album', ui.api_huddle_album)
+    app.router.add_get('/api/albums', ui.api_albums)
     app.router.add_get('/api/guilds/{guild_id}/lyrics', ui.api_lyrics)
     app.router.add_get('/api/guilds/{guild_id}/playlists', ui.api_playlists)
     app.router.add_post('/api/guilds/{guild_id}/playlists', ui.api_playlist_action)
@@ -3428,6 +3519,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .addrow input[type=text] { flex: 1; background: var(--panel2); border: 1px solid var(--border);
       color: var(--text); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
   .addrow input[type=text]:focus { outline: 1px solid var(--accent); }
+  .albums { margin-top: 10px; display: grid; gap: 6px; }
+  .album { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; background: var(--panel2); }
+  .album img, .album .nocover { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; flex: none; background: var(--border); }
+  .album .meta { flex: 1; min-width: 0; }
+  .album .meta b, .album .meta span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .album .meta span { color: var(--muted); font-size: 12px; }
   .qhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .qhead h2 { font-size: 15px; margin: 0; }
   .section-actions { display:flex; align-items:center; gap:5px; }
@@ -4562,7 +4659,8 @@ function render() {
       <datalist id="suggestions"></datalist>
       <button class="primary" onclick="addSong(false)">Add</button>
       <button onclick="addSong(true)">Play next</button>
-    </div></div>`;
+      <button onclick="findAlbums()" title="Search albums by name and add a whole one">💿 Albums</button>
+    </div>${albumPanelHTML()}</div>`;
 
   const settingsHtml = `<div class="card" id="settingsPanel"><div class="qhead"><h2>⚙️ All settings</h2>
       <button onclick="toggleSettings()" aria-label="Close settings">✕ Close</button></div>
@@ -4761,6 +4859,50 @@ async function splitStems(target, index) {
     const res = await api(basePath + 'api/guilds/' + selected + '/stems',
       {method: 'POST', body: JSON.stringify({target, index})});
     toast('✂ ' + res.message);
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+// Albums found by name (api/albums): "Add album" queues every song in album order.
+let albumHits = null;
+
+async function findAlbums() {
+  const input = document.getElementById('q');
+  const query = input ? input.value.trim() : '';
+  if (!query) return;
+  toast('⏳ Searching albums…');
+  try {
+    const res = await api(basePath + 'api/albums?q=' + encodeURIComponent(query));
+    albumHits = res.results || [];
+    if (!albumHits.length) toast('No album found for “' + query + '”');
+    render();
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+function albumPanelHTML() {
+  if (!albumHits || !albumHits.length) return '';
+  return `<div class="albums">` + albumHits.map((a, i) => {
+    const info = [a.artist, a.year, a.tracks ? a.tracks + ' songs' : ''].filter(Boolean).join(' · ');
+    return `<div class="album">${a.cover ? `<img src="${esc(mediaUrl(a.cover))}" alt="" loading="lazy">` : '<span class="nocover"></span>'}
+      <div class="meta"><b>${esc(a.title)}</b><span>${esc(info)}</span></div>
+      <button class="primary" onclick="addAlbum(${i}, false)">Add album</button>
+      <button onclick="addAlbum(${i}, true)" title="Play the whole album next, in order">Next</button>
+    </div>`;
+  }).join('') + `<button onclick="albumHits=null;render()">Close albums</button></div>`;
+}
+
+async function addAlbum(index, playNext) {
+  const album = albumHits && albumHits[index];
+  if (!album) return;
+  toast('⏳ Adding ' + album.title + '…');
+  try {
+    const res = await api(basePath + 'api/guilds/' + selected + '/play',
+      {method: 'POST', body: JSON.stringify({query: album.url, next: playNext})});
+    const count = res.added || (album.tracks || 0);
+    toast(res.started ? '▶️ Playing album: ' + album.title
+        : '✅ Added album ' + album.title + (count ? ' (' + count + ' songs)' : ''));
+    if (res.state) { state = res.state; lastStateAt = Date.now(); }
+    albumHits = null;
+    render();
   } catch (e) { toast('❌ ' + e.message); }
 }
 

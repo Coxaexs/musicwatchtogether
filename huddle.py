@@ -354,6 +354,7 @@ def _playlist_track(entry):
     artist = ''
     if ' — ' in title:
         title, artist = title.split(' — ', 1)
+    artist = entry.get('artist') or artist
     return {
         'query': query or title,
         'title': title,
@@ -364,11 +365,12 @@ def _playlist_track(entry):
 
 
 async def play_many(guild_id, entries, playlist_name, cover=None, start_now=False,
-                    mixes=None):
+                    mixes=None, next_up=False):
     """Queue a whole playlist at once; the bot resolves each one as it nears.
 
     `mixes` holds each entry's transition into the next when the playlist is
-    mixed (see webui.playlist_mix_specs)."""
+    mixed (see webui.playlist_mix_specs).  `next_up` puts them ahead of what is
+    already queued, in order."""
     tracks = [_playlist_track(entry) for entry in entries]
     for track, spec in zip(tracks, mixes or []):
         track['mix'] = spec
@@ -376,6 +378,7 @@ async def play_many(guild_id, entries, playlist_name, cover=None, start_now=Fals
         'channelId': channel_id_from(guild_id),
         'tracks': tracks,
         'startNow': bool(start_now),
+        'next': bool(next_up),
         'playlist': {'name': playlist_name, 'cover': cover},
         'requestedBy': f'Playlist: {playlist_name}',
     })
@@ -440,6 +443,23 @@ _SIMPLE_ACTIONS = {
     'shuffle': {'name': 'shuffle'},
     'clear': {'name': 'clear'},
 }
+
+
+def queue_action(name, body, length):
+    """The hub player action for the web player's reorder / top / skipto buttons (0-based on both sides)."""
+    def position(key):
+        try:
+            value = int(body.get(key, -1))
+        except (TypeError, ValueError):
+            value = -1
+        if not 0 <= value < length:
+            raise ValueError('That queue position no longer exists.')
+        return value
+    if name == 'reorder':
+        return {'name': 'move', 'from': position('from'), 'to': position('to')}
+    if name == 'top':
+        return {'name': 'move', 'from': position('index'), 'to': 0}
+    return {'name': 'skipto', 'index': position('index')}
 
 
 async def action(guild_id, body):
@@ -514,6 +534,11 @@ async def action(guild_id, body):
                    'mode': {'song': 'track', 'track': 'track', 'queue': 'queue'}.get(mode, 'off')}
     elif name == 'remove':
         payload = {'name': 'remove', 'index': int(body.get('index') or 0)}
+    elif name in ('reorder', 'top', 'skipto'):
+        # The hub clamps positions instead of refusing them, so a stale click (the queue moved on since the page drew
+        # it) would move or play the wrong song: check against the queue as it is now, like the Discord player does.
+        length = len((await _room_player(guild_id)).get('queue') or [])
+        payload = queue_action(name, body, length)
     elif name == 'previous':
         # Huddle keeps no history yet; restarting the track is the closest thing.
         payload = {'name': 'seek', 'positionMs': 0}
