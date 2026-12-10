@@ -18,6 +18,7 @@ HOFFLE_PATHS = [
     ("POST", "/api/huddle/resolve"),
     ("GET", "/api/huddle/album"),
     ("GET", "/api/albums"),
+    ("GET", "/api/autocomplete"),
     ("GET", "/api/lyrics/search"),
     ("GET", "/api/lyrics/candidates"),
     ("POST", "/api/lyrics/pick"),

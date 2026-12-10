@@ -764,6 +764,7 @@ HOFFLE_BOT_PATHS = re.compile(
     r'admin/(?:huddle-link|watch-ticket|watch-command|musixmatch)'
     r'|huddle/(?:resolve|search|album)'
     r'|albums'
+    r'|autocomplete'
     r'|lyrics/(?:search|candidates|pick|ask-musixmatch)'
     r'|words'
     r'|library/(?:songs|delete)'
