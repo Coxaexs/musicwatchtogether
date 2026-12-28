@@ -1414,6 +1414,7 @@ class WebUI:
         if not session:
             return web.json_response(dj.inactive_state())
         full = request.query.get('full') == '1'
+        session.watched_at = time.monotonic()        # somebody has the booth open: what they do has to be heard at once
         state = session.state(full=full)
         if full:
             state['catalog'] = dj.catalog()

@@ -628,6 +628,7 @@ class Feed:
     def __init__(self):
         self.frames = []           # [t ms, bytes(6), notes bytes(3) or None], None between runs
         self.clock = None          # t ms of the last frame added
+        self.delay = 0.0           # ms the music made now is still kept by the sender (huddle_voice.Line)
         self.beat = None           # (beat, bpm) at the first frame waiting
         self.stems = False
         self.events = []           # {"k", "at", ...}
@@ -677,6 +678,7 @@ class Feed:
     def add(self, t_ms, values, beat=None, bpm=None, stems=False, notes=None):
         # Frames keep the audio's clock, one block apart, the way a listener
         # plays the blocks; the sender's own jitter is not the music's.
+        t_ms += self.delay
         expected = None if self.clock is None else self.clock + FRAME_MS
         if expected is not None and abs(t_ms - expected) <= self.RESYNC_MS:
             t_ms = expected
@@ -703,6 +705,9 @@ class Feed:
         return run
 
     def event(self, kind, at_ms, **extra):
+        at_ms += self.delay
+        if "until" in extra:
+            extra["until"] = int(extra["until"] + self.delay)
         self.events.append({"k": kind, "at": int(at_ms), **extra})
         del self.events[:-8]
 
