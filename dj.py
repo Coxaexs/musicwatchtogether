@@ -569,6 +569,11 @@ class Deck:
         self.cue_preview = False
         self.ended = False
         self.gesture = False        # a scripted hand on the record (Gesture)
+        self.moves = None           # Real DJ's own touches for this song (djmoves.read), None = none prepared
+        self.shift = 0              # samples gone back by touches that repeat a word (_word_again): the key lock hears no jump
+        self.made = None            # the change to the next song as prepared sound (djmoves.read_change), while it is due or under way
+        self.gate = 0               # samples at the start of the next block that stay silent: a song that starts inside a block
+        self.moves_ok = (0.0, 0.0)  # (monotonic time, song seconds): until when Real DJ lets a touch begin and end
         self.phase_snap = False
         self.nudge = 0.0            # sync's phase-hold, a tiny rate offset
 
@@ -702,6 +707,13 @@ class Deck:
                 positions[wrap] = loop_in + (positions[wrap] - loop_in) % length
                 if new_pos >= loop_out:
                     new_pos = loop_in + (new_pos - loop_in) % length
+        # A prepared touch that says a word again: at its landing the deck goes back so many whole bars, once, and the
+        # touch lies over them. The beat count never stands still, and the song goes on from the landing.
+        said = self._word_again(self.pos, end > 0 and start > 0 and max(start, end) <= FAST_RATE and not self.scratch and not self.brake)
+        ahead = positions if said else None
+        if said and said["on"] == "armed":
+            land, back = said["lands"], said["back"]
+            positions = np.where(ahead >= land, ahead - back, ahead)
         total = len(self.audio)
         # Key lock: a deck playing forward off its own tempo goes through the stretcher. A hand
         # on the record, a brake or reverse is the record itself, so those stay varispeed.
@@ -709,7 +721,8 @@ class Deck:
         stretch = self.stretch
         if (self.keylock and start > 0 and end > 0 and self.scratch is None and not self.brake
                 and not self.reverse and not self.gesture and keylock.available()):
-            locked = stretch.read(self.pos, n, float(rates.mean()), self._locked_source, loop)
+            wrap = (loop[0] + self.shift, loop[1] + self.shift) if loop else None
+            locked = stretch.read(self.pos + self.shift, n, float(rates.mean()), self._locked_source, wrap)
         elif stretch.active:
             stretch.stop()
         valid = (positions >= 0) & (positions < total - 1)
@@ -727,8 +740,14 @@ class Deck:
         else:
             a = self.audio[index].astype(np.float32)
             b = self.audio[index + 1].astype(np.float32)
-            out = self._apply_stems(a + (b - a) * frac, index, frac, n)
+            out = self._apply_stems(a + (b - a) * frac, index, frac, n, said=said, ahead=ahead)
+        if said and said["on"] == "armed" and new_pos >= said["lands"]:
+            new_pos -= said["back"]
+            self.shift += said["back"]
+            said["on"] = "again"
         if out is not None:
+            if self.made:
+                out, valid = self._made(out, index, frac, n, valid)
             out = out * (valid[:, None] / 32768.0)
         # Changing over between the plain deck and the stretcher takes one block's crossfade.
         fade = (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
@@ -756,12 +775,20 @@ class Deck:
                 self.playing = False
                 self.rate_now = 0.0
         self.pos = new_pos
+        if self.gate:
+            out = out.copy()
+            out[: self.gate] = 0
+            self.gate = 0
         return out.astype(np.float32)
 
     def _locked_source(self, start, count):
         """(count, 2) float32 of the song from sample `start`, stems mixed, for the key lock's stretcher."""
         total = len(self.audio)
-        index = np.arange(start, start + count)
+        index = np.arange(start, start + count) - self.shift
+        said = self._word_again(None)
+        ahead = index if said else None
+        if said and said["on"] == "armed":
+            index = np.where(index >= said["lands"], index - said["back"], index)
         if self.loop_on and self.loop_out is not None and self.loop_in is not None:
             loop_in, loop_out = int(self.loop_in * SR), int(self.loop_out * SR)
             if loop_out - loop_in > 64:
@@ -770,7 +797,7 @@ class Deck:
         valid = (index >= 0) & (index < total - 1)
         index = np.clip(index, 0, total - 2)
         frac = np.zeros((count, 1), np.float32)
-        out = self._apply_stems(self.audio[index].astype(np.float32), index, frac, count)
+        out = self._apply_stems(self.audio[index].astype(np.float32), index, frac, count, said=said, ahead=ahead)
         return (out * (valid[:, None] / 32768.0)).astype(np.float32)
 
     @property
@@ -782,7 +809,39 @@ class Deck:
     def has_stems(self):
         return self.stems is not None and self.use_stems
 
-    def _apply_stems(self, x, index, frac, n, fetch=None):
+    def _parts_whole(self):
+        gains = {**dict.fromkeys(stems.ALL_CONTROLS, 1.0), **self.stem_gain}
+        return self.use_stems and not self.karaoke and all(v == 1.0 for v in gains.values())
+
+    def _word_again(self, pos, may=True):
+        """The touch that repeats a word and is under way at `pos`, if any (pos None: only ask). "on" is None, "no" (not this
+        time), "armed" (it began, the landing is ahead), "again" (gone back, playing over the last bars) or "over"."""
+        for m in self.moves or ():
+            if not m.get("back"):
+                continue
+            if pos is not None:
+                first, land, back, state = m["from"], m["lands"], m["back"], m["on"]
+                ends = first + len(m["sound"]) - back
+                free = may and not self.loop_on and not self.reverse and not self.slip and self._parts_whole()
+                soon = first - SR // 10            # decided a moment before, so that not even its first block is missed
+                if state == "over":
+                    m["on"] = "over" if pos < land else "no"       # let go half way: not once more on the way to the landing
+                elif state in (None, "no"):
+                    if pos < soon:
+                        m["on"] = None
+                    elif state is None:
+                        since, until = self.moves_ok
+                        m["on"] = "armed" if (free and pos <= first and time.monotonic() - since < 2
+                                              and m["until"] <= until) else "no"
+                elif state == "armed" and (not free or not soon <= pos <= land):
+                    m["on"] = "no"
+                elif state == "again" and not land - back - SR // 10 <= pos < ends:
+                    m["on"] = "over"
+            if m["on"] in ("armed", "again"):
+                return m
+        return None
+
+    def _apply_stems(self, x, index, frac, n, fetch=None, said=None, ahead=None):
         """Mix x (the whole track) with per-stem gains, ramped over the block.
 
         Only drums, bass and vocals are stored (plus guitar and piano for some
@@ -803,7 +862,21 @@ class Deck:
         if self.karaoke and end["vocals"] > stems.KARAOKE_GUIDE:
             end = dict(end, vocals=stems.KARAOKE_GUIDE)
         self.stem_now = dict(end)
-        if self.stems is None or all(start[k] == 1.0 and end[k] == 1.0 for k in stems.ALL_CONTROLS):
+        whole = all(start[k] == 1.0 and end[k] == 1.0 for k in stems.ALL_CONTROLS)
+        if self.moves and fetch is None:
+            x = self._moved(x, index, frac, n, whole and self.use_stems and not self.loop_on and not self.reverse)
+        if said is not None and fetch is None:
+            # Counted along the touch's own sound: straight on through the landing, whichever pass this is.
+            along = ahead.astype(np.int64) - said["from"] + (said["back"] if said["on"] == "again" else 0)
+            sound = said["sound"]
+            weight = ((along >= 0) & (along < len(sound) - 1)).astype(np.float32)[:, None]
+            if not (whole and self.use_stems):
+                weight *= 1 - (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
+                said["on"] = "over" if said["on"] == "again" else "no"
+            along = np.clip(along, 0, len(sound) - 2)
+            a = sound[along]
+            x = x + (a + (sound[along + 1] - a) * frac - x) * weight
+        if self.stems is None or whole:
             return x
         ramp = (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
         g_other = start["other"] + (end["other"] - start["other"]) * ramp
@@ -822,6 +895,50 @@ class Deck:
             b = source[i, index + 1].astype(np.float32)
             out += (a + (b - a) * frac) * g
         return out
+
+    def _moved(self, x, index, frac, n, free):
+        """x, with the sound of a prepared touch in its place where one lies (djmoves.py). A touch begins only at its own beginning
+        and while Real DJ says so; when something else takes hold of the song (free is False) it gives way within the block."""
+        low, high = int(min(index[0], index[-1])), int(max(index[0], index[-1]))
+        for m in self.moves:
+            if m.get("back"):
+                continue
+            first, sound = m["from"], m["sound"]
+            last = first + len(sound) - 1
+            if high < first or low >= last:
+                m["on"] = None
+                continue
+            if m["on"] is None:
+                since, until = self.moves_ok
+                m["on"] = (free and low <= first + SR // 10 and time.monotonic() - since < 2 and m["until"] <= until)
+            if not m["on"]:
+                continue
+            at = np.clip(index - first, 0, last - first - 1)
+            weight = ((index >= first) & (index < last)).astype(np.float32)[:, None]
+            if not free:
+                weight *= 1 - (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
+                m["on"] = False
+            a = sound[at]
+            x = x + (a + (sound[at + 1] - a) * frac - x) * weight
+        return x
+
+    def _made(self, x, index, frac, n, valid):
+        """x, with a prepared change to the next song over it (Engine._run_made). After the landing only what still rings of this
+        song is left of it, and then nothing."""
+        m = self.made
+        along = index - m["from"]
+        last = len(m["sound"]) - 2
+        inside = (along >= 0) & (along <= last)
+        at = np.clip(along, 0, last)
+        a = m["sound"][at]
+        weight = inside.astype(np.float32)[:, None]
+        if m.get("off"):                            # let go before the landing: the song is itself again within the block
+            weight *= 1 - (np.arange(1, n + 1, dtype=np.float32) / n)[:, None]
+            self.made = None
+        x = x + (a + (m["sound"][at + 1] - a) * frac - x) * weight
+        if m.get("landed"):
+            x = x * inside[:, None]
+        return x, valid
 
     def stem_presence(self, name, t0, t1):
         """How much of the mix stem `name` makes up between t0 and t1 seconds (0..1)."""
@@ -1117,6 +1234,8 @@ class Transition:
         self.gap = min(4, self.beats)
         self.landed = False
         self.lanes = None              # control curves, for a custom mix
+        self.made = None               # or a change prepared as sound (djmoves.read_change): see DJEngine._run_made
+        self.effect = None             # the roll or echo such a mix has on now
         if style == CUSTOM:
             self.label = "Your mix"
 
@@ -1397,9 +1516,15 @@ class DJEngine:
 
     def _run_transition(self, beat_step):
         tr = self.transition
+        for deck in self.decks.values():
+            if deck.made and not deck.made.get("landed") and (not tr or tr.made is not deck.made):
+                deck.made["off"] = True         # its change was called off
         if not tr or tr.done:
             return
         out, inn = tr.out, tr.inn
+        if tr.made:
+            self._run_made(tr, beat_step)
+            return
         if not tr.started:
             current = out.beat_at(out.seconds) if out.bpm else None
             if (tr.start_beat is None or not out.playing or current is None
@@ -1564,11 +1689,40 @@ class DJEngine:
                 deck.color_fx = "filter"
                 deck.color = _clamp(get("filter"), -1.0, 1.0)
             if deck.has_stems:
-                deck.stem_gain.update({stem: _clamp(get(stem), 0.0, 1.0)
-                                       for stem in mixes.STEMS if get(stem) is not None})
+                gains = {stem: _clamp(get(stem), 0.0, 1.0)
+                         for stem in mixes.STEMS + mixes.EXTRA_STEMS if get(stem) is not None}
+                if deck.extra is None and any(stem in gains for stem in mixes.EXTRA_STEMS):
+                    # No separate guitar here after all: it is in "other", so that stays up while the guitar should.
+                    gains["other"] = max(gains.get(stem, 0.0) for stem in ("other",) + mixes.EXTRA_STEMS)
+                deck.stem_gain.update(gains)
             elif get("bass") is not None and get("low") is None:
                 # No stems (yet): the bass curve is played on the low EQ instead.
                 deck.eq["low"] = KILL_DB * (1 - _clamp(get("bass"), 0.0, 1.0))
+
+        self._lane_effect(tr, values)
+
+    def _lane_effect(self, tr, values):
+        """A custom mix's roll and echo on the booth's one effect unit; the roll goes first where both are on."""
+        want = None
+        for deck, side in ((tr.out, "out"), (tr.inn, "in")):
+            roll, echo = values.get(f"{side}.roll") or 0.0, values.get(f"{side}.echo") or 0.0
+            if want is None and (roll or echo):
+                want = ("roll", roll, deck.name) if roll else ("echo", echo, deck.name)
+        if want == tr.effect:
+            return
+        beat_seconds = self.clock()[0]
+        if tr.effect:
+            self.fx.set_on(False, beat_seconds)
+        tr.effect = want
+        if want:
+            kind, amount, self.fx.target = want
+            self.fx.type = kind
+            if kind == "roll":
+                self.fx.beat = min(range(len(FX_BEATS)), key=lambda i: abs(FX_BEATS[i] - amount))
+                self.fx.level = 1.0
+            else:
+                self.fx.beat, self.fx.level = FX_BEATS.index(3 / 4), amount
+            self.fx.set_on(True, beat_seconds)
 
     def add_loop(self, voice):
         """Play a LoopVoice over the mix (at most three at a time)."""
@@ -1739,6 +1893,46 @@ class DJEngine:
             keep.append(item)
         self.automations = keep
 
+    def _run_made(self, tr, beat_step):
+        """A change prepared as sound: it lies over the old song on that song's own samples, and on its landing the new song's deck
+        starts, inside the block and on the very sample. Until then anything that takes hold of either deck calls it off."""
+        out, inn, made = tr.out, tr.inn, tr.made
+        end = made["from"] + len(made["sound"]) - 1
+        if tr.landed:
+            tr.elapsed = min(tr.beats, tr.elapsed + beat_step)
+            if out.made is not made or not out.playing or out.pos >= end:
+                self._finish_transition(tr)
+            return
+        rate, spin = out.play_rate(), out.brake if tr.started and out.brake and out.brake[0] in ("stop", "start") else None
+        left = made["from"] + made["hand"] - out.pos
+        now = out.rate_now if spin else 1.0             # paused or resumed: the record slows down or comes up to speed, the change on it
+        due = left <= BLOCK * now
+        ok = (out.playing and inn.loaded and not inn.playing and abs(rate - 1) < 1e-4 and not out.loop_on and out.scratch is None
+              and not out.slip and not out.gesture and (out._parts_whole() or not out.has_stems) and not inn.karaoke
+              and (left > -BLOCK if spin else not out.brake and left > 0) and not (due and spin and spin[0] == "stop")
+              and (tr.started or out.pos <= made["from"]))
+        if not ok:
+            self.transition = None
+            if out.made is made:
+                made["off"] = True
+            return
+        if not tr.started:
+            if out.pos < made["from"] - 2 * BLOCK:
+                return
+            tr.started = True
+            out.made = made
+            inn.sync, inn.pitch, inn.nudge, inn.bend, inn.fader = False, 0.0, 0.0, 0.0, 1.0
+            inn.eq.update({"hi": 0.0, "mid": 0.0, "low": 0.0})
+            inn.color, inn.stem_gain = 0.0, stems.StemGains()
+            inn.stem_now = dict(inn.stem_gain)
+        tr.elapsed = _clamp((out.pos - made["from"]) / SR / out.beat_seconds, 0.0, tr.beats)
+        if due:
+            wait = min(BLOCK, max(0, math.ceil(left / max(now, 0.05) - 1e-6)))
+            inn.pos = inn.shadow = made["new"] - left
+            inn.playing, inn.brake, inn.rate_now, inn.gate = True, spin, now, wait
+            made["landed"] = tr.landed = True
+            self.master_name = inn.name
+
     def _start_transition(self, tr):
         out, inn = tr.out, tr.inn
         tr.started = True
@@ -1820,6 +2014,7 @@ class DJEngine:
             self._drop_in(inn)
         out.playing = False
         out.brake = None
+        out.made = None
         out.ended = True             # spent: Auto DJ loads the next song here
         out.loop_on = False
         out.eq.update({"hi": 0.0, "mid": 0.0, "low": 0.0})
@@ -1829,6 +2024,9 @@ class DJEngine:
         inn.color = 0.0
         if tr.style == CUSTOM:
             inn.fader = 1.0
+            if tr.effect:
+                self.fx.set_on(False, self.clock()[0])      # an echo rings on
+                tr.effect = None
         for deck in (out, inn):
             deck.stem_gain = stems.StemGains()
         side = inn.xf if inn.xf in ("A", "B") else ("B" if inn.name == "B" else "A")
@@ -2100,6 +2298,7 @@ class DJSession:
         self.crowd = club.crowd(room) if room else None   # the club's say, for Real DJ
         self.three = False               # Real DJ: 3 songs (layer a third song's vocal)
         self.ai = True                   # beta, on by default: Real DJ uses the offline AI analysis (djbrain)
+        self.moves = True                # Real DJ plays its own prepared touches inside a song (djmoves.py)
         self.top = True                  # NEW mixes: a song with an opening line is played from the top. Off = CLASSIC
         self.lyrics = True               # FOLLOW LYRICS: Real DJ cuts and loops on the ends of sung lines (words.py)
         self.spin = True                 # VINYL STOP & START: pause / play slow down and speed up like a record
@@ -2306,22 +2505,37 @@ class DJSession:
         for deck in self.engine.decks.values():
             deck.ai = self.ai
 
+    def set_moves(self, on):
+        """SONG MOVES: Real DJ picks and prepares touches inside each song; off, it plays its old ones."""
+        self.moves = bool(on)
+        with self.engine.lock:
+            for deck in self.engine.decks.values():
+                deck.moves = None
+        if self.real:
+            self.real.moves_for = set()
+
     async def _separate(self, deck, token, audio):
         """Split the deck's song into stems in the background; it plays meanwhile."""
+        # Which song this is, read now: by the time the split is done the deck may hold the next one, and that one's name
+        # was then put on these stems (36 songs played as another song, found 2026-12-26).
+        with self.engine.lock:
+            if deck.load_token != token:
+                return
+            keys, title = list(deck.info.get("keys") or ()), deck.info.get("title")
+            meta = dict(deck.meta)
         try:
             # Shielded: a booth closing mid-split still finishes into the cache.
             result = await asyncio.shield(
                 stems.SEPARATOR.separate(audio, wanted=lambda: deck.load_token == token,
-                                         title=deck.info.get("title")))
+                                         title=title))
             if result is not None and result.shape != (len(stems.NAMES),) + audio.shape:
                 raise RuntimeError(f"stems have shape {result.shape}, expected {audio.shape}")
             extra = None
             if result is not None:
-                keys, title = deck.info.get("keys"), deck.info.get("title")
                 extra = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: _keep_split(audio, result, keys, title))
                 grid = await asyncio.get_running_loop().run_in_executor(
-                    None, beatgrid.refine, dict(deck.meta), result[stems.NAMES.index("drums")])
+                    None, beatgrid.refine, meta, result[stems.NAMES.index("drums")])
                 grid = djbrain.grid_fix(grid, keys)
         except asyncio.CancelledError:
             raise
@@ -2808,6 +3022,8 @@ class DJSession:
                 self.set_station(body["station"])
             if "ai" in body:
                 self.set_ai(bool(body["ai"]))
+            if "moves" in body:
+                self.set_moves(bool(body["moves"]))
             if "top" in body:
                 self.set_top(bool(body["top"]))
             if "lyrics" in body:
@@ -3149,7 +3365,7 @@ class DJSession:
             "kind": self.kind,
             "live": self.live,
             "auto": {"on": self.auto, "style": self.auto_style, "beats": self.auto_beats,
-                     "mode": self.mode, "vibe": self.vibe, "three": self.three, "ai": self.ai, "top": self.top, "lyrics": self.lyrics,
+                     "mode": self.mode, "vibe": self.vibe, "three": self.three, "ai": self.ai, "top": self.top, "lyrics": self.lyrics, "moves": self.moves,
                      "spin": self.spin, "autoplay": self.autoplay, "station": self.station, "stations": stations.catalog(),
                      "real": self.real.state() if self.real else None},
             "stems": {"on": self.stems_on, "available": stems.enabled()},
@@ -3295,7 +3511,7 @@ class DJSession:
                                "position": round(d.seconds, 2),
                                "playing": bool(playing and name == on_air)}
         snap = {"kind": self.kind, "auto": self.auto, "mode": self.mode, "vibe": self.vibe,
-                "three": self.three, "ai": self.ai, "ai_v": AI_DEFAULT_V, "top": self.top, "lyrics": self.lyrics, "spin": self.spin, "stems": self.stems_on, "paused": self.paused,
+                "three": self.three, "ai": self.ai, "ai_v": AI_DEFAULT_V, "moves": self.moves, "top": self.top, "lyrics": self.lyrics, "spin": self.spin, "stems": self.stems_on, "paused": self.paused,
                 "autoplay": self.autoplay, "played": sorted(self.played)[-300:], "station": self.station,
                 "decks": decks, "on_air": on_air if on_air in decks else None, "saved_at": time.time()}
         if self.kind == "huddle":
@@ -3340,6 +3556,7 @@ class DJSession:
         self.played.update(str(t) for t in snap.get("played") or [] if t)
         # Sets saved before AI became the default (no ai_v) stored "off" only because it was; they get it on too.
         self.set_ai(bool(snap.get("ai")) if snap.get("ai_v") == AI_DEFAULT_V else True)
+        self.moves = bool(snap.get("moves", True))
         self.set_top(bool(snap.get("top", True)))
         self.set_lyrics(bool(snap.get("lyrics", True)))
         self.spin = bool(snap.get("spin", True))
@@ -3423,6 +3640,14 @@ def saved_mix(out_deck, in_deck, mix=None, soon=False):
     cue = in_deck.cue if cue is None else _clamp(float(cue), 0.0, max(0.0, in_deck.duration - 1.0))
     ratio = mixer.tempo_ratio(out_deck.live_bpm(), in_deck.bpm) if in_deck.bpm else None
     return {"mix": mix, "start_beat": start, "cue": cue, "sync": bool(ratio and abs(ratio - 1) <= 0.16)}
+
+
+def made_transition(out_deck, in_deck, made):
+    """The transition for a change prepared as sound."""
+    beats = math.ceil(len(made["sound"]) / SR / out_deck.beat_seconds)
+    tr = Transition(out_deck, in_deck, CUSTOM, beats, out_deck.beat_at(made["from"] / SR))
+    tr.made, tr.label = made, made["name"]
+    return tr
 
 
 def custom_transition(out_deck, in_deck, saved):

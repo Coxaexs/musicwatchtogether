@@ -99,9 +99,18 @@ class RealDJTests(unittest.TestCase):
         big = [p["big"] for p in s["phrases"]]
         self.assertEqual(big[:7], [False, False, True, True, False, True, True])
         self.assertEqual(s["entry"], 1)                 # one phrase before the first chorus
-        self.assertEqual(s["exit"], 7)                  # after the second chorus
+        self.assertEqual(s["exit"], max(7, realdj.leave_floor(deck, len(s["phrases"])) + 1))    # after the second chorus, and two thirds in
         played = deck.time_of_beat(s["exit_beat"]) - deck.time_of_beat(s["entry_beat"])
         self.assertTrue(realdj.MIN_PLAY <= played <= realdj.MAX_PLAY, played)
+
+    def test_no_song_is_left_before_two_thirds(self):
+        import random
+        _session, a = self.loaded(self.files[0])
+        _session, b = self.loaded(self.files[1], "B")
+        floor = realdj.LEAVE_FROM * a.duration
+        for seed in range(8):
+            plan = realdj.plan_transition(a, b, 0, [], random.Random(seed), "club")
+            self.assertGreaterEqual(a.time_of_beat(plan.start_beat), floor - 0.01, plan.why)
 
     def test_next_song_follows_tempo_key_and_energy(self):
         out = {"bpm": 124, "camelot": "8A", "energy": 0.6}

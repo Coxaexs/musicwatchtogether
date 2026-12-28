@@ -44,6 +44,32 @@ class ReuseTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_stems_are_kept_under_the_song_that_was_split_not_the_one_on_the_deck_by_then(self):
+        b = os.path.join(self.tmp.name, "b.wav")
+        click_track(b, 100, seconds=20)
+        first, going = asyncio.Event(), asyncio.Event()
+        split = stems.SEPARATOR.separate.side_effect
+
+        async def slow(audio, **kwargs):
+            if not first.is_set():                      # the first song's split takes until the second song is on the deck
+                first.set()
+                await going.wait()
+            return await split(audio, **kwargs)
+        stems.SEPARATOR.separate.side_effect = slow
+
+        async def run():
+            session = dj.DJSession("t", "test", ListCrate([]))
+            await session.load("A", {"title": "a", "file": self.a, "keys": ["yt:aaaaaaaaaaa"]})
+            one = session.stem_tasks["A"]
+            await first.wait()
+            await session.load("A", {"title": "b", "file": b, "keys": ["yt:bbbbbbbbbbb"]})
+            going.set()
+            await asyncio.gather(one, session.stem_tasks["A"], return_exceptions=True)
+        asyncio.run(run())
+        tracks = stems.load_index()["tracks"]
+        self.assertEqual(tracks["yt:aaaaaaaaaaa"]["hash"], stems.track_hash(dj.decode_track(self.a)))
+        self.assertEqual(tracks["yt:bbbbbbbbbbb"]["hash"], stems.track_hash(dj.decode_track(b)))
+
     def test_second_load_comes_from_the_cache_even_with_a_file(self):
         item = {"title": "a", "file": self.a, "keys": ["yt:aaaaaaaaaaa"]}
 

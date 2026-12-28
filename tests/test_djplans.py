@@ -84,6 +84,8 @@ class PlanLoading(unittest.TestCase):
 class Engine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.addClassCleanup(setattr, realdj, "LEAVE_FROM", realdj.LEAVE_FROM)
+        realdj.LEAVE_FROM = 0.0               # two-minute songs: no room after two thirds (test_realdj.py tests that rule)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.path = os.path.join(cls.tmp.name, "a.wav")
         song(cls.path, 124, SHAPE)

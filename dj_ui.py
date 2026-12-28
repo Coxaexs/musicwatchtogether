@@ -355,6 +355,8 @@ body:not(.realmode) .realonly{display:none!important}
     <div class="seg" id="lyricsSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
   <div class="opt"><div><b>AI analysis<span class="tag">REAL DJ · BETA</span></b><small>Songs that sound alike follow each other, and exits, entries, loops and effects go where an AI that listened to each song says they fit.</small></div>
     <div class="seg" id="aiSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
+  <div class="opt"><div><b>Song moves<span class="tag">REAL DJ</span></b><small>Listens to each song beforehand and picks a few moments of its own in it: half-time drums, a breath before the chorus, a voice left alone. Off: the quick effects at the end of a phrase, as before. <span id="movesNote"></span></small></div>
+    <div class="seg" id="movesSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
   <div class="opt"><div><b>Songs at once<span class="tag">REAL DJ</span></b><small>3: a third song's vocal sings over the playing beat for a phrase, then that song plays next.</small></div>
     <div class="seg" id="threeSeg"><button data-v="2">2</button><button data-v="3">3</button></div></div>
   <h4>Decks</h4>
@@ -677,6 +679,7 @@ function wire(){
    addEventListener('keydown',e=>{if(e.key==='Escape')shut()})}
   $$('#topSeg button').forEach(b=>b.onclick=()=>api({op:'auto',top:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'New mixes: songs with an opening line are played from the top.':'Classic mixes: the booth mixes as it did before.')));
   $$('#aiSeg button').forEach(b=>b.onclick=()=>api({op:'auto',ai:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'AI (beta): songs that sound alike, and exits, entries and effects an AI picked for each song.':'AI off: the DJ as before.')));
+  $$('#movesSeg button').forEach(b=>b.onclick=()=>api({op:'auto',moves:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'Song moves: Real DJ prepares a few moments for each song.':'Song moves off: the quick effects as before.')));
   $('#pauseSet').onclick=()=>api({op:S&&S.paused?'resume':'pause'});
   $$('#threeSeg button').forEach(b=>b.onclick=()=>api({op:'auto',three:b.dataset.v==='3'}).then(r=>r&&toast(b.dataset.v==='3'?'3 songs: a third song sings over the beat for a phrase, then plays next.':'2 songs: back to back.')));
   $('#autoTop').onclick=modeBtn('auto','Auto DJ: the queue in order, smooth mixes.');
@@ -907,6 +910,9 @@ function renderAuto(){
   $$('#vibeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.vibe||'club')));
   $$('#threeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.three?'3':'2')));
   $$('#aiSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.ai?'1':'0')));
+  $$('#movesSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.moves===false?'0':'1')));
+  {const parts=[];const mv=(a.real&&a.real.moves)||{};for(const k of DECKS)if(mv[k])parts.push(`Deck ${k}: `+(mv[k].map(t=>`${t.name} ${Math.floor(t.at/60)}:${String(Math.floor(t.at%60)).padStart(2,'0')}`).join(', ')||'none fit'));
+   const h=parts.join(' · ');const n=$('#movesNote');if(n.textContent!==h)n.textContent=h}
   $$('#topSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.top?'1':'0')));
   $$('#lyricsSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.lyrics===false?'0':'1')));
   $$('#spinSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.spin===false?'0':'1')));

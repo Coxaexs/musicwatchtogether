@@ -42,8 +42,10 @@ import numpy as np
 
 import club
 import djbrain
+import djmoves
 import loops as loop_crate
 import mixer
+import mixes
 import stations
 import stems
 import words
@@ -54,7 +56,8 @@ logger = logging.getLogger("MusicBot.RealDJ")
 
 PHRASE = 32                    # beats: 8 bars of 4/4
 MIN_PLAY = 60.0                # seconds of each song, at least ...
-MAX_PLAY = 170.0               # ... and at most
+MAX_PLAY = 170.0               # ... and at most, unless that is before LEAVE_FROM
+LEAVE_FROM = 0.66              # no mix out of a song begins before this much of it, so its peak is heard (a skip still may)
 TEMPO_MATCH = 0.06             # beat-matchable without a tempo ride
 TEMPO_RIDE = 0.15              # beyond this, no blend: a drop or echo out
 GUITAR_RIDE_MIN = 0.3          # guitar share of the old song's mix for a guitar ride (as dj.py)
@@ -109,6 +112,12 @@ ENTRY_WEIGHTS = {"safe": 2.0, "energetic": 2.5, "creative": 1.0}
 EXIT_WEIGHTS = {"safe": 2.0, "energetic": 2.5, "creative": 1.0}
 
 
+def leave_floor(deck, count):
+    """The first phrase a mix out of this song may begin on: LEAVE_FROM of the song, with a phrase left to mix over."""
+    beat = deck.beat_at(deck.duration * LEAVE_FROM)
+    return max(0, min(count - 1, int(math.ceil(beat / PHRASE - 1e-6))))
+
+
 def _with_brain(deck, s):
     """Leave the song at one of Gemini's exit options instead of the built-in spot, when one is trustworthy.
 
@@ -134,7 +143,7 @@ def _with_brain(deck, s):
         for option in options:
             phrase = int(round(deck.beat_at(option["at"]) / PHRASE))
             length = deck.time_of_beat(phrase * PHRASE) - start_t
-            if s["entry"] + 2 <= phrase <= count and MIN_PLAY * 0.75 <= length <= MAX_PLAY * 1.6:
+            if max(s["entry"] + 2, leave_floor(deck, count) + 1) <= phrase <= count and MIN_PLAY * 0.75 <= length <= MAX_PLAY * 1.6:
                 usable.append((option, phrase))
         if not usable:
             return s
@@ -350,6 +359,7 @@ def _structure(deck):
     while end_t - start_t > MAX_PLAY and exit_phrase - 1 > entry + 1:
         exit_phrase -= 1
         end_t = deck.time_of_beat(exit_phrase * PHRASE)
+    exit_phrase = max(exit_phrase, leave_floor(deck, count) + 1)
     return {"phrases": phrases, "big": big, "entry": entry, "exit": exit_phrase,
             "entry_beat": entry * PHRASE, "exit_beat": exit_phrase * PHRASE,
             "first_big_beat": first_big * PHRASE}
@@ -455,6 +465,11 @@ def sound_similarity(out, inn):
     return djbrain.similarity((getattr(out, "info", None) or {}).get("keys"), (getattr(inn, "info", None) or {}).get("keys"))
 
 
+#: How much a mix that is ready for these two songs speaks for playing them in a row. About what one step of energy or a
+#: near key is worth: it decides between songs that fit, and does not drag in one that doesn't.
+READY_BONUS = 0.45
+
+
 def pick_next(items, out_deck, minutes, history, rng=random, lift=0.0, station=None):
     """Index of the crate item to play next (or None for an empty crate).
 
@@ -473,6 +488,7 @@ def pick_next(items, out_deck, minutes, history, rng=random, lift=0.0, station=N
     centre = stations.STATIONS[station]["energy"] - 0.5 if station in stations.STATIONS else 0.0
     target = min(0.95, max(0.1, energy_target(minutes) * (0.6 if station else 1.0) + (0.2 if station else 0.0) + centre + lift))
     played = {(h.get("title") or "").lower() for h in history[:40]}
+    ready = mixes.followers(getattr(out_deck, "info", None)) if out_deck else set()
     recent = [(h.get("artist") or "").lower() for h in history[:2]]
     best = None
     for index, item in enumerate(items[:100]):
@@ -485,6 +501,8 @@ def pick_next(items, out_deck, minutes, history, rng=random, lift=0.0, station=N
             score += 0.8
         if stems.enabled() and stems.lookup(item.get("keys") or []):
             score -= 0.25           # stems ready: the fancy transitions are possible
+        if ready and mixes.song_id(item) in ready:
+            score -= READY_BONUS    # a mix for these two is there already: drawn by someone, or practised on Oracle
         if station:
             score += stations.score(item.get("keys"), station)
         if out_keys:                # offline analysis: songs that sound like what is playing flow better
@@ -595,6 +613,7 @@ class Plan:
         self.ride = ride               # outgoing pitch (%) to walk to before mixing
         self.why = why
         self.loops = []                # borrowed parts to play over the mix (_loop_spec)
+        self.made = None               # a change prepared as sound (djmoves.prepare_change)
         self.saved = None              # a mix from the mix editor (dj.saved_mix), played as drawn
         self.gap = None                # from the top: beats the old song is cut before the new beat lands
         self.in_delay = 0              # ... and beats into them the new song starts
@@ -724,7 +743,7 @@ def plan_transition(out, inn, current_beat, last_styles, rng=random, vibe="club"
     if so:
         exit_beat = so["exit_beat"]
         tail = beats if style not in ("echo", "cut", "brake", "spinback") else 0
-        start = exit_beat - tail
+        start = max(exit_beat - tail, leave_floor(out, len(so["phrases"])) * PHRASE)
         start = math.floor(start / 8) * 8
     else:
         end_beat = out.beat_at(out.music_end())
@@ -1315,7 +1334,7 @@ def plan_with_stems(out, inn, current, last_styles, rng=random, vibe="club"):
     P = PHRASE
     count = len(so["phrases"])
     first_big = so["big"][0] if so["big"] else so["entry"]
-    earliest = max(int(math.ceil((current + 6) / P)), first_big + 1)
+    earliest = max(int(math.ceil((current + 6) / P)), first_big + 1, leave_floor(out, count))
     ideal_end = so["exit"]
     candidates = []
     # The loop crate: a drum groove and a riff from other songs, for a borrowed groove.
@@ -1551,18 +1570,30 @@ class RealDJ:
         self.drop_wanted = None        # when the crowd cheered for a drop (monotonic)
         self.borrow_for = None         # (deck, wave id) a borrowed part was prepared for, and the part (club.prepare_borrow)
         self.borrow_spec = None
+        self.moves_for = set()         # (deck, wave id): songs whose own touches were asked for (djmoves.py)
+        self.moves_task = None         # the one being prepared
+        self.change = None             # its own change from the playing song to the next, prepared as sound (djmoves.prepare_change)
+        self.change_for = None         # (deck, wave id, deck, wave id) it is for, or was asked for
+        self.change_task = None
+        self.changes_lately = ()
+        self.soon_lately = False       # did the last song that came announce itself? Then the next one doesn't
+        self.moves_doing = None        # and the (deck, wave id) it is for
+        self.moves_lately = ()         # what the last prepared song got, so that the next one gets something else
+        self.big_lately = ()           # (guest | break | None, who sang) of the last prepared songs, newest last (djmoves.too_soon)
 
     def minutes(self):
         return (time.monotonic() - self.started_at) / 60
 
     def state(self):
-        return {"plan": self.plan.json() if self.plan else None, "next": self.next_title,
+        moves = {d.name: [{"at": m["at"], "name": m["name"]} for m in d.moves] for d in self.session.engine.decks.values()
+                 if d.loaded and getattr(d, "moves", None) is not None}
+        return {"plan": self.plan.json() if self.plan else None, "next": self.next_title, "moves": moves,
                 "vibe": self.vibe, "three": self.three,
                 "layer": ({"title": self.layer["title"], "stage": self.layer["stage"]} if self.layer else None),
                 "energy_target": round(energy_target(self.minutes()), 2)}
 
     async def tick(self):
-        from dj import Transition, _xfader_toward, DECKS
+        from dj import Transition, made_transition
         session = self.session
         engine = session.engine
         decks = engine.decks
@@ -1576,6 +1607,8 @@ class RealDJ:
         with engine.lock:
             m = engine.master() or playing[0]
             other = decks["B" if m.name == "A" else "A"]
+        self._own_moves(m, other, tr)
+        self._own_change(m, other, tr)
         if tr:
             return
         if other.playing:
@@ -1614,7 +1647,10 @@ class RealDJ:
                             other.cue, f", tempo ride {self.plan.ride:+.1f}%" if self.plan.ride else "")
             if self.plan is None or self.plan_for != plan_key:
                 return                   # still planning for these decks
+            self._take_change(m, other)
             plan = self.plan
+            if plan is None:
+                return
             if not m.bpm:
                 left = (m.music_end() - 12 - m.seconds) / max(0.05, m.base_rate())
                 if left <= 0:
@@ -1628,7 +1664,15 @@ class RealDJ:
             self._crowd_drop(m, plan, current)
             self._flourish(m, plan, current)
             seconds_left = (plan.start_beat - current) * m.beat_seconds / max(0.05, m.base_rate())
-            if seconds_left < 1.2:
+            if seconds_left < 1.2 and plan.made:
+                engine.transition = made_transition(m, other, plan.made)
+                engine.transition.move, engine.transition.why = plan.move, plan.why
+                self.changes_lately = (*self.changes_lately, plan.made["kind"])[-2:]
+                self.soon_lately = bool((plan.made.get("soon") or {}).get("told"))
+                self.change = None
+                self._started(plan, plan.move)
+                self._schedule_horn(other)
+            elif seconds_left < 1.2:
                 engine.transition = Transition(m, other, plan.style, plan.beats, plan.start_beat)
                 engine.transition.samples = self._transition_samples(plan.style)
                 # For the mix reviewer's recording (mixtape.py): which move this was and why.
@@ -1674,6 +1718,8 @@ class RealDJ:
         """Ready a borrowed part for the playing song (once a song, in the background) for _flourish's remix touch:
         another song's drums, its bass line, or a guitar or piano riff whose notes agree with this song's."""
         key = (m.name, m.wave_id)
+        if self._has_own(m):
+            return
         if (self.borrow_for and self.borrow_for[0] == key) or not m.has_stems or not m.bpm or not loop_crate.enabled():
             return
         options = [("drums", 2.0), ("bass", 1.0)]
@@ -1851,8 +1897,120 @@ class RealDJ:
         q = min(1.0, (current - begin) / PHRASE)
         m.pitch = self.ride_from + (plan.ride - self.ride_from) * q
 
+    def _own_moves(self, m, other, tr):
+        """Have each song's own touches prepared, and say until where the playing song may play them (Deck._moved)."""
+        session = self.session
+        if not getattr(session, "moves", False) or not djmoves.enabled():
+            return
+        engine = session.engine
+        for d in (m, other):
+            key = (d.name, d.wave_id)
+            if (self.moves_task is None and d.loaded and d.has_stems and d.stems_status == "ready" and key not in self.moves_for
+                    and d.seconds < 0.6 * d.duration and djmoves.song_id(d.info.get("keys"))):
+                self.moves_for.add(key)
+                self.moves_doing = key
+                self.moves_task = asyncio.create_task(self._prepare_moves(d, d.load_token, d.audio, list(d.info["keys"])))
+        plan = self.plan if self.plan_for and self.plan_for[:2] == (other.name, other.wave_id) else None
+        until = 0.5 * m.music_end()              # nothing is known yet about where it ends
+        if plan and m.bpm:
+            until = m.time_of_beat(plan.start_beat)
+            for beat, _length, _repeats, at in plan.hooks or ():
+                until = min(until, at if at is not None else m.time_of_beat(beat))
+        busy = tr or other.playing or engine.loops or engine.fx.on or self.layer
+        with engine.lock:
+            self._announce(m, plan)
+            m.moves_ok = (time.monotonic(), -1.0 if busy else until - 0.5)
+            other.moves_ok = (0.0, 0.0)
+        for t in m.moves or ():
+            if t["on"] not in (None, False, "no") and not t.get("told"):
+                t["told"] = True
+                self.touches = (self.touches + [t["move"]])[-20:]
+                logger.info("Real DJ: %s at %d s in %r", t["name"], t["at"], m.info.get("title"))
+
+    def _announce(self, m, plan):
+        """Under the engine's lock: the line of the next song that is heard before its change lies among the playing song's touches exactly as long as that
+        change is the plan. A touch in the same place gives way to it, unless it is sounding already."""
+        soon = plan.made.get("soon") if plan and plan.made else None
+        moves = m.moves or []
+        if any(t["move"] == "soon" and t is not soon and t["on"] is None for t in moves):
+            m.moves = moves = [t for t in moves if t["move"] != "soon" or t is soon or t["on"] is not None]
+        if not soon or any(t is soon for t in moves) or m.pos > soon["from"] - SR // 5:
+            return
+        ends = lambda t: t["from"] + len(t["sound"]) - t.get("back", 0)
+        near = [t for t in moves if t["from"] < ends(soon) + SR and ends(t) > soon["from"] - SR]
+        if any(t["on"] not in (None, False, "no") for t in near):
+            return
+        m.moves = [t for t in moves if not any(t is n for n in near)] + [soon]
+
+    def _own_change(self, m, other, tr):
+        """Have the change from the playing song to the next one worked out, once, as soon as both lie on their decks with their parts."""
+        session = self.session
+        key = (m.name, m.wave_id, other.name, other.wave_id)
+        if self.change is not None and self.change_for != key and not tr:
+            self.change = None
+        if not djmoves.changes_enabled() or not getattr(session, "moves", False) or tr or self.change_task is not None or self.change_for == key:
+            return
+        if (m.loaded and other.loaded and not other.playing and m.bpm and other.bpm and all(d.has_stems and d.stems_status == "ready" for d in (m, other))
+                and m.seconds < 0.55 * m.duration and djmoves.song_id(m.info.get("keys")) and djmoves.song_id(other.info.get("keys"))
+                and not mixes.drawn(m.info, other.info)):
+            self.change, self.change_for = None, key
+            self.change_task = asyncio.create_task(self._prepare_change(m, other, key))
+
+    async def _prepare_change(self, m, other, key):
+        try:
+            change = await djmoves.prepare_change(m.audio, list(m.info["keys"]), other.audio, list(other.info["keys"]),
+                                                  other.trim - m.trim,
+                                                  (*self.changes_lately, *(["not:soon"] if self.soon_lately else [])))
+            if change is not None and self.change_for == key and key == (m.name, m.wave_id, other.name, other.wave_id):
+                change["trims"] = (m.trim, other.trim)
+                self.change = change
+        finally:
+            self.change_task = None
+
+    def _take_change(self, m, other):
+        """Under the engine's lock: its own change takes the place of the planned one while it is still ahead; let go when it can't be played."""
+        from dj import CUSTOM
+        plan, change = self.plan, self.change
+        if change is None or self.change_for != (m.name, m.wave_id, other.name, other.wave_id):
+            return
+        fits = (abs(m.play_rate() - 1) < 1e-4 and not m.loop_on and not other.karaoke and m.pos < change["from"]
+                and abs((other.trim - m.trim) - (change["trims"][1] - change["trims"][0])) < 0.3)
+        if plan.made:
+            if not fits:
+                self.plan = self.change = None      # the next tick plans another way
+            return
+        if not fits or m.pos > change["from"] - 3 * SR:
+            return
+        own = Plan(CUSTOM, max(1, round(len(change["sound"]) / SR / m.beat_seconds)), m.beat_at(change["from"] / SR), change["new"] / SR,
+                   why="its own change: %s" % change["name"])
+        own.made, own.move, own.label = change, "made_" + change["kind"], change["name"]
+        self.plan, self.ride_from = own, None
+        other.sync, other.cue = False, own.in_cue
+        other.seek(own.in_cue)
+        logger.info("Real DJ %s: into %r with %s, from %.0f s", self.session.key, other.info.get("title"), own.why, change["from"] / SR)
+
+    async def _prepare_moves(self, deck, token, audio, keys):
+        try:
+            moves = await djmoves.prepare(audio, keys, (*self.moves_lately, *djmoves.too_soon(self.big_lately)))
+            with self.session.engine.lock:
+                if moves is None or deck.load_token != token or not self.session.moves:
+                    return
+                deck.moves = moves
+            if moves:
+                self.moves_lately = tuple(t["move"] for t in moves)
+            big = next(((t["move"], t.get("who")) for t in moves if t["move"] in djmoves.BIG), (None, None))
+            self.big_lately = (*self.big_lately, big)[-6:]
+        finally:
+            self.moves_task = self.moves_doing = None
+
+    def _has_own(self, m):
+        """Its own touches are there, or on their way: the old ones stay out."""
+        return getattr(m, "moves", None) is not None or self.moves_doing == (m.name, m.wave_id)
+
     def _flourish(self, m, plan, current):
         """A touch on the playing song at the end of a phrase (how often: vibe)."""
+        if self._has_own(m):
+            return
         s = structure(m)
         if not s or current < PHRASE:
             return

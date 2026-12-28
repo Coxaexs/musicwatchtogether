@@ -12,7 +12,8 @@ songs meet in that order, instead of planning one.
 
 A lane is a list of [beat, value] points joined by straight lines; before its
 first point and after its last the value holds. A control without a lane
-stays where it normally is (volume and tone full, filter off).
+stays where it normally is (volume and tone full, filter off). The effects
+("roll", "echo") switch at their points instead of gliding between them.
 """
 
 import json
@@ -28,9 +29,13 @@ FILE = os.path.join(DATA_DIR, "dj_mixes.json")
 SIDES = ("out", "in")
 TONE = ("low", "mid", "hi")
 STEMS = ("drums", "bass", "vocals", "other")
+#: Only some songs have these apart; without a curve of their own they go with "other" (stems.StemGains).
+EXTRA_STEMS = ("guitar", "piano")
 #: control -> (lowest, highest, where it rests)
-RANGE = dict({"vol": (0.0, 1.0, 1.0), "filter": (-1.0, 1.0, 0.0)},
-             **{name: (0.0, 1.0, 1.0) for name in TONE + STEMS})
+#: "roll" repeats the last so many beats of a deck (0: off), "echo" is how loud its echo is; both are switched, not swept.
+RANGE = dict({"vol": (0.0, 1.0, 1.0), "filter": (-1.0, 1.0, 0.0), "roll": (0.0, 4.0, 0.0), "echo": (0.0, 1.0, 0.0)},
+             **{name: (0.0, 1.0, 1.0) for name in TONE + STEMS + EXTRA_STEMS})
+SWITCHED = ("roll", "echo")
 CONTROLS = tuple(f"{side}.{name}" for side in SIDES for name in RANGE)
 MAX_BEATS = 128
 MAX_POINTS = 64
@@ -103,7 +108,18 @@ def value_at(points, beat):
 
 def at(lanes, beat):
     """Every control that has a lane, at `beat` beats into the mix."""
-    return {control: value_at(points, beat) for control, points in lanes.items() if points}
+    return {control: (switched_at if control.endswith(SWITCHED) else value_at)(points, beat)
+            for control, points in lanes.items() if points}
+
+
+def switched_at(points, beat):
+    """The value of the last point that was reached: a switch does not glide."""
+    value = 0.0
+    for at_beat, v in points:
+        if beat + 1e-6 < at_beat:
+            break
+        value = v
+    return value
 
 
 def song_id(info):
@@ -170,6 +186,14 @@ def get(out_info, in_info):
     with _lock:
         entry = _load().get(pair)
     return entry.get("mix") if entry else None
+
+
+def drawn(out_info, in_info):
+    """Whether somebody drew this pair's mix, or picked it: not one the DJ practised by itself."""
+    pair = _pair(out_info, in_info)
+    with _lock:
+        entry = _load().get(pair) if pair else None
+    return bool(entry) and entry.get("by") != "oracle-rehearse"
 
 
 def put(out_info, in_info, spec, by=None):
