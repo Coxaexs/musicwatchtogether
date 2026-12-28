@@ -4,11 +4,13 @@ import sys
 import tempfile
 import unittest
 import wave
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import config  # noqa: E402
 import dj  # noqa: E402
 
 
@@ -386,6 +388,9 @@ class DJEngineTests(unittest.TestCase):
                 "    pcm = np.fromfile(job['input'], dtype='<i2').reshape(-1, 2)\n"
                 "    np.save(job['output'], np.stack([pcm // 2, pcm // 4, pcm // 8]))\n"
                 "    print(json.dumps({'id': job['id'], 'ok': True, 'seconds': 0}), flush=True)\n")
+        for where in (mock.patch.object(config, "STEMS_ENABLED", True), mock.patch.dict(os.environ, {"DJ_STEMS_LOCAL": "1"})):
+            where.start()                            # whatever this machine's settings say
+            self.addCleanup(where.stop)
         saved = (dj.stems.PYTHON, dj.stems.WORKER, dj.stems.CACHE_DIR)
         dj.stems.PYTHON, dj.stems.WORKER = sys.executable, fake
         dj.stems.CACHE_DIR = os.path.join(self.tmp.name, "stems")
