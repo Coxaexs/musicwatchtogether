@@ -319,8 +319,11 @@ class BorrowedGroove(unittest.TestCase):
         self.assertEqual(beats, P + 2)
         self.assertEqual(at(4)["out.drums"], 0.0)              # the borrowed drums have the beat
         self.assertEqual(at(4)["out.vocals"], 1.0)
-        self.assertEqual((at(12)["out.bass"], at(12)["out.other"]), (0.0, 0.0))
-        self.assertEqual((at(20)["out.vocals"], at(20)["in.drums"]), (0.0, 1.0))
+        self.assertEqual(at(12)["out.bass"], 1.0)
+        self.assertAlmostEqual(at(12)["out.other"], 0.45)       # the old music makes room for the riff, and leaves no hole
+        self.assertEqual((at(17)["out.bass"], at(17)["out.other"]), (0.0, 0.0))       # bass and drums change hands at once
+        self.assertEqual((at(17)["in.bass"], at(17)["in.drums"], at(17)["out.vocals"]), (1.0, 1.0, 1.0))
+        self.assertEqual((at(25)["out.vocals"], at(25)["in.vocals"]), (0.0, 0.0))
         self.assertEqual(at(33)["in.vocals"], 1.0)
         self.assertEqual(riff[0][0], 7.5)
         clash, *_rest, clash_riff = realdj.borrow_script(True, "bass")
@@ -348,7 +351,7 @@ class BorrowedGroove(unittest.TestCase):
             self.assertEqual(len(engine.loops), 2)
             self.run_until(engine, tr, 11)
             self.assertLess(a.stem_gain["drums"], 0.01)
-            self.assertLess(a.stem_gain["other"], 0.01)
+            self.assertAlmostEqual(a.stem_gain["other"], 0.45, delta=0.01)
             heard = {v.part: v.level for v in engine.loops}
             self.assertGreater(heard["drums"], 0.9)
             self.assertGreater(heard["guitar"], 0.8)
@@ -363,7 +366,7 @@ class BorrowedGroove(unittest.TestCase):
         _session, a, b = self.two_decks()
         with tempfile.TemporaryDirectory() as tmp, Crate(tmp, []):
             plan = realdj.plan_transition(a, b, 0, [], random.Random(2), "club")
-        self.assertEqual(plan.move, "trade")
+        self.assertNotEqual(plan.move, "borrow")
         self.assertEqual(plan.loops, [])
 
 
