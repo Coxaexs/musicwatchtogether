@@ -93,6 +93,8 @@ class Crate:
 class RoutineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.addClassCleanup(setattr, realdj, "LEAVE_FROM", realdj.LEAVE_FROM)
+        realdj.LEAVE_FROM = 0.0               # two-minute songs: no room after two thirds (test_realdj.py tests that rule)
         cls.tmp = tempfile.TemporaryDirectory()
         cls.files, cls.stems = [], {}
         for name, bpm in (("a", 124), ("b", 125), ("c", 123)):

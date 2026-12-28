@@ -6,31 +6,32 @@ and publishes the resulting audio as a genuine WebRTC bot participant.
 """
 
 import asyncio
+from collections import deque
 import gc
 from fractions import Fraction
 import json
 import logging
+import os
 import sys
 import time
 from types import SimpleNamespace
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
 import numpy as np
 from av import AudioFrame
-import aiortc.codecs
-from aiortc.codecs import OpusEncoder as DefaultOpusEncoder
-from aiortc import (
-    MediaStreamTrack,
-    RTCPeerConnection,
-    RTCSessionDescription,
-)
+from aiortc import MediaStreamTrack, RTCPeerConnection
 from aiortc.contrib.media import MediaRelay
-from aiortc.sdp import candidate_from_sdp
 
+import club
 import config
 import dj
 import huddle
+import huddle_rtc
+from huddle_rtc import OPUS_BITRATE, MusicOpusEncoder  # noqa: F401
+import huddle_sender
+import melody
+import lufs
 import mixer
 from loop_watchdog import LoopWatchdog
 import stems
@@ -49,7 +50,6 @@ SAMPLE_RATE = 48_000
 SAMPLES_PER_FRAME = 960
 CHANNELS = 2
 BYTES_PER_FRAME = SAMPLES_PER_FRAME * CHANNELS * 2
-OPUS_BITRATE = 256_000
 # Keep three seconds of already-decoded PCM ahead of the sender. This does not
 # add three seconds of playback latency: FFmpeg fills it faster than realtime,
 # while the first frame is still sent immediately. It does absorb CDN and
@@ -62,33 +62,6 @@ MUSIC_FILTERS = {
     "8d": "apulsator=hz=0.09",
     "karaoke": "pan=stereo|c0=c0-c1|c1=c1-c0",
 }
-
-
-class MusicOpusEncoder(DefaultOpusEncoder):
-    """Use Discord-like music bandwidth instead of aiortc's 96 kbps default."""
-
-    def __init__(self):
-        super().__init__()
-        self.codec.bit_rate = OPUS_BITRATE
-        # aiortc defaults to Opus' speech-tuned VOIP mode. That aggressively
-        # models voices and can add a faint watery/noisy texture to music.
-        self.codec.options = {
-            "application": "audio",
-            "vbr": "on",
-            "compression_level": "10",
-        }
-
-
-# aiortc resolves this module global when an RTP sender starts.
-aiortc.codecs.OpusEncoder = MusicOpusEncoder
-aiortc.codecs.CODECS["audio"][0].parameters.update(
-    {
-        "stereo": 1,
-        "sprop-stereo": 1,
-        "useinbandfec": 1,
-        "maxaveragebitrate": OPUS_BITRATE,
-    }
-)
 
 
 def _api_url(path: str) -> str:
@@ -119,12 +92,32 @@ class RoomAudioTrack(MediaStreamTrack):
         self._url = None
         self.track_id = None
         self._filters = []
+        #: Level for the song playing (lufs.filters_for), spliced into every decoder for it.
+        self._gain = []
         self._mix = None
         # Seconds into the source that the decoder has delivered so far.
         self._start_pos = 0.0
         self._src_pos = 0.0
         # A live DJ booth (dj.DJEngine) replaces the FFmpeg source entirely.
         self.dj = None
+        # The club's lights for the ordinary player (club.Feed, set by the
+        # publisher), measured off the decoded blocks waiting to be sent.
+        self.light = None
+        self.meter = club.PlayerMeter()
+        #: AutoMix's analysis of the song playing (its beat grid), or None.
+        self.analysis = None
+        # Blocks put into the queue and taken out of it since it was last
+        # emptied, and the blocks of a spliced AutoMix transition among them
+        # (first, end, and the outgoing song's mix point): the lights' beat
+        # for a block depends on which song (or the blend) it belongs to.
+        self._queued = 0
+        self._taken = 0
+        self._segment = None
+        #: Called when what was already handed to the sender must not be heard any more (a seek, a pause, another song).
+        self.on_flush = None
+        self._marker = None
+        #: The AutoMix blend the lights are showing ({"style", "progress"}), or None.
+        self.mix_info = None
 
     async def configure(
         self,
@@ -135,18 +128,24 @@ class RoomAudioTrack(MediaStreamTrack):
         duration_seconds: float = 0,
         settings: dict | None = None,
         track_id: str | None = None,
+        gain_url: str | None = None,
     ):
+        """gain_url: the song's own file when `url` is something else for it (the karaoke
+        instrumental), so both play at the song's measured level."""
         self._volume = max(0.0, min(1.0, volume / 100))
         async with self._process_lock:
             await self._stop_process()
             self._paused = paused
             self._url = url
+            if track_id != self.track_id:
+                self.meter.reset()
             self.track_id = track_id
             self._start_pos = self._src_pos = max(0.0, position_seconds)
             if paused or not url:
                 return
             settings = settings or {}
-            filters = self._base_filters(settings)
+            self._gain = lufs.filters_for(gain_url or url)
+            filters = self._with_gain(self._base_filters(settings), self._gain)
             # With AutoMix the mixer renders the transition; the old
             # fade-out/fade-in only applies to the plain crossfade setting.
             fade = 0 if settings.get("automix") else int(settings.get("crossfade_seconds") or 0)
@@ -168,6 +167,14 @@ class RoomAudioTrack(MediaStreamTrack):
             self._reader_task = asyncio.create_task(self._pump_frames())
 
     @staticmethod
+    def _with_gain(filters: list, gain: list) -> list:
+        """Put the song's level after the preset (so a bass boost is limited too), before the resampler."""
+        if not gain:
+            return list(filters)
+        at = next((i for i, f in enumerate(filters) if f.startswith("aresample")), len(filters))
+        return [*filters[:at], *gain, *filters[at:]]
+
+    @staticmethod
     def _base_filters(settings: dict) -> list:
         filters = []
         preset = settings.get("audio_filter")
@@ -181,11 +188,12 @@ class RoomAudioTrack(MediaStreamTrack):
 
     @staticmethod
     async def _spawn(url: str, position_seconds: float, filters: list):
+        # ffmpeg refuses to open a file with these: they are http options.
+        network = ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "2"]
         command = [
             "ffmpeg", "-nostdin", "-loglevel", "error",
             "-ss", f"{max(0.0, position_seconds):.3f}",
-            "-reconnect", "1", "-reconnect_streamed", "1",
-            "-reconnect_delay_max", "2",
+            *(network if url.startswith("http") else []),
             "-i", url, "-vn", "-af", ",".join(filters),
             "-acodec", "pcm_s16le", "-f", "s16le",
             "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS), "pipe:1",
@@ -224,6 +232,13 @@ class RoomAudioTrack(MediaStreamTrack):
                 self._frames.get_nowait()
             except asyncio.QueueEmpty:
                 break
+        self._queued = self._taken = 0
+        self._segment = None
+        if self._marker is not None:
+            self._marker.cancel()
+            self._marker = None
+        if self.on_flush is not None:
+            self.on_flush()
 
         process = self._process
         self._process = None
@@ -243,6 +258,7 @@ class RoomAudioTrack(MediaStreamTrack):
     async def _put_bytes(self, pending: bytearray):
         while len(pending) >= BYTES_PER_FRAME:
             await self._frames.put(bytes(pending[:BYTES_PER_FRAME]))
+            self._queued += 1
             del pending[:BYTES_PER_FRAME]
 
     async def _pump_frames(self):
@@ -270,12 +286,16 @@ class RoomAudioTrack(MediaStreamTrack):
                     await self._put_bytes(pending)
                     await self._frames.put(mix["on_start"])
                     pending.extend(mix["segment"])
+                    first = self._queued
+                    self._segment = (first, first + len(pending) // BYTES_PER_FRAME, mix["out_at"])
                     self._mix = None
                     self._url = mix["next_url"]
                     self.track_id = mix["next_track_id"]
                     self._start_pos = self._src_pos = mix["next_resume"]
+                    self._gain = mix.get("next_gain") or []
                     replacement = await self._spawn(
-                        mix["next_url"], mix["next_resume"], self._filters)
+                        mix["next_url"], mix["next_resume"],
+                        self._with_gain(self._filters, self._gain))
                     self._process = replacement
                     asyncio.create_task(self._kill(process))
                     logger.info("AutoMix: transition into %s (pid %s)",
@@ -294,6 +314,75 @@ class RoomAudioTrack(MediaStreamTrack):
         async with self._process_lock:
             await self._stop_process()
         super().stop()
+
+    def _light_ahead(self):
+        """The club's light LOOKAHEAD ahead of this block: from the decoded
+        block that will be sent then (FFmpeg keeps seconds of them queued)."""
+        queue = getattr(self._frames, "_queue", None)
+        if not queue:
+            return
+        ahead = min(len(queue) - 1, int(club.LOOKAHEAD * SAMPLE_RATE / SAMPLES_PER_FRAME))
+        item = queue[ahead]
+        if not isinstance(item, bytes):
+            return                       # a mix marker: the next block will do
+        values = self.meter.frame(item)
+        block = SAMPLES_PER_FRAME / SAMPLE_RATE
+        index = self._taken + sum(1 for i in range(ahead) if isinstance(queue[i], bytes))
+        segment = self._segment
+        mix = None
+        if segment and index < segment[1]:
+            first, end, out_at = segment
+            if index >= first:
+                # The blend itself: neither song's grid holds, so the
+                # listeners find the beat from the kicks until it is over.
+                beat = bpm = None
+                mix = {"style": "AutoMix", "progress": round((index - first) / max(1, end - first) * 20) / 20}
+            else:
+                beat, bpm = club.player_beat(self.analysis, out_at - (first - index) * block)
+        else:
+            self._segment = None
+            position = self._src_pos - (len(queue) - ahead) * block
+            beat, bpm = club.player_beat(self.analysis, position)
+        if mix != self.mix_info:
+            self.mix_info = mix
+            self.light.info = {**(self.light.info or {"mode": "player"}), "mix": mix}
+        self.light.add(time.time() * 1000 + ahead * 1000 * block, values, beat, bpm, notes=self.meter.notes)
+
+    def take(self, ahead: float):
+        """The next block for the sender, heard `ahead` seconds from now, or None when there is none (yet)."""
+        engine = self.dj
+        if engine is not None:
+            light = getattr(engine, "light", None)
+            if light is not None:
+                light.delay = ahead * 1000
+            try:
+                return engine.render()
+            except Exception:
+                logger.exception("DJ render failed")
+                return bytes(BYTES_PER_FRAME)
+        if self._paused:
+            return None
+        while True:
+            try:
+                item = self._frames.get_nowait()
+            except asyncio.QueueEmpty:
+                return None
+            if not callable(item):
+                break
+            # A transition marker: the mix starts with the next frame.
+            self._marker = asyncio.get_running_loop().call_later(ahead, self._mix_begins, item)
+        self._taken += 1
+        if self.light is not None and self.light.wanted:
+            self.light.delay = ahead * 1000
+            self._light_ahead()
+        return item
+
+    @staticmethod
+    def _mix_begins(item):
+        try:
+            item()
+        except Exception:
+            logger.exception("AutoMix start callback failed")
 
     async def recv(self):
         loop = asyncio.get_running_loop()
@@ -337,9 +426,13 @@ class RoomAudioTrack(MediaStreamTrack):
                     except Exception:
                         logger.exception("AutoMix start callback failed")
                     item = await asyncio.wait_for(self._frames.get(), timeout=1)
-                data = item if isinstance(item, bytes) else data
+                if isinstance(item, bytes):
+                    self._taken += 1
+                    data = item
             except asyncio.TimeoutError:
                 pass
+            if self.light is not None and self.light.wanted:
+                self._light_ahead()
 
         if self._volume < 0.999 and data.strip(b"\0"):
             # Vectorised: the per-sample Python loop cost ~0.4 ms of every
@@ -356,8 +449,200 @@ class RoomAudioTrack(MediaStreamTrack):
         return frame
 
 
+class Sender:
+    """The process that sends the music (huddle_sender.py), one for all rooms: started with the first room that needs it."""
+
+    def __init__(self):
+        self.process = None
+        self.lines = {}
+        self.numbers = 0
+        self.starting = asyncio.Lock()
+        self.tasks = []
+
+    @staticmethod
+    def wanted() -> bool:
+        return os.getenv("HUDDLE_SENDER", "1") != "0"
+
+    async def ready(self) -> bool:
+        async with self.starting:
+            if self.process is not None and self.process.returncode is None:
+                return True
+            up = None
+            try:
+                up = await asyncio.create_subprocess_exec(
+                    sys.executable, "-B", huddle_sender.__file__, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL, limit=1 << 20, env={**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+                first = json.loads(await asyncio.wait_for(up.stdout.readline(), 30))
+                if first.get("t") != "ready":
+                    raise RuntimeError("it said %r" % first)
+            except Exception as error:
+                logger.warning("The music sender did not start (%s: %s); the bot sends the music itself", type(error).__name__, error)
+                if up is not None and up.returncode is None:
+                    up.kill()
+                return False
+            self.process = up
+            self.tasks = [asyncio.create_task(self._listen(up))]
+            logger.info("Music sender started (pid %s)", up.pid)
+            return True
+
+    async def _listen(self, process):
+        while True:
+            try:
+                line = await process.stdout.readline()
+            except (ValueError, ConnectionError):
+                break
+            if not line:
+                break
+            try:
+                message = json.loads(line)
+                room = self.lines.get(message.get("room"))
+                if message["t"] == "error":
+                    logger.warning("Music sender: %s", message["text"])
+                elif room is not None:
+                    await room.hear(message)
+            except Exception:
+                logger.exception("Music sender: could not follow %r", line[:120])
+        if self.process is process:
+            self.process = None
+        gone = list(self.lines.values())
+        self.lines.clear()
+        if gone:
+            logger.warning("The music sender ended (%s); %d room(s) start again", process.returncode, len(gone))
+        for line in gone:
+            await line.lost()
+
+    async def stop(self):
+        process, self.process = self.process, None
+        self.lines.clear()
+        if process is not None and process.returncode is None:
+            process.stdin.close()
+            try:
+                await asyncio.wait_for(process.wait(), 3)
+            except asyncio.TimeoutError:
+                process.kill()
+
+
+class Line:
+    """A room's way to the sender: blocks and messages out, how far it has played back in."""
+
+    #: Seconds of music made ahead. With somebody at the booth a move has to be heard at once; on its own the DJ needs no hurry,
+    #: and the ordinary player's blocks are thrown away at a seek or a pause, so there more costs nothing.
+    HANDS_ON, ALONE, PLAYER = 0.12, 0.8, 1.6
+    WATCHED = 4.0
+
+    def __init__(self, sender: Sender, publisher):
+        sender.numbers = (sender.numbers + 1) % 65_536
+        self.sender, self.publisher, self.number = sender, publisher, sender.numbers
+        self.process = sender.process
+        self.gen = self.sent = self.played = 0
+        self.at = time.monotonic()
+        self.playing, self.volume = None, None
+        self.health, self.health_at = [], time.monotonic()
+        sender.lines[self.number] = self
+        self.task = asyncio.create_task(self._feed())
+
+    def _write(self, kind: bytes, body: bytes):
+        process = self.process
+        if process.returncode is None and not process.stdin.is_closing():
+            process.stdin.write(huddle_sender.HEAD.pack(kind, self.number, len(body)) + body)
+
+    def tell(self, message: dict):
+        self._write(b"J", json.dumps(message).encode())
+
+    def flush(self):
+        self.gen += 1
+        self.sent = self.played = 0
+        self.at = time.monotonic()
+        self.tell({"t": "flush", "gen": self.gen})
+
+    def ahead(self) -> float:
+        """Seconds of music the sender still has, going by the clock since it last said so."""
+        since = min(time.monotonic() - self.at, 0.3) if self.played else 0.0
+        return max(0.0, (self.sent - self.played) * huddle_sender.BLOCK - since)
+
+    def target(self) -> float:
+        source = self.publisher.source
+        if source.dj is None:
+            return self.PLAYER
+        session = dj.sessions.get(huddle.PREFIX + self.publisher.channel_id)
+        watched = getattr(session, "watched_at", 0.0) if session else 0.0
+        return self.HANDS_ON if time.monotonic() - watched < self.WATCHED else self.ALONE
+
+    def step(self) -> int:
+        """Hands over what is missing, a few blocks at a time: filling up must not hold the bot up in turn."""
+        source, made = self.publisher.source, 0
+        playing = source.dj is not None or not source._paused
+        if playing != self.playing:
+            self.playing = playing
+            self.tell({"t": "play", "on": playing})
+        volume = 1.0 if source.dj is not None else source._volume
+        if volume != self.volume:
+            self.volume = volume
+            self.tell({"t": "volume", "v": volume})
+        target, ahead = self.target(), self.ahead()
+        while ahead < target and made < 3:
+            data = source.take(ahead)
+            if data is None:
+                break
+            self._write(b"A", data)
+            self.sent += 1
+            made += 1
+            ahead += huddle_sender.BLOCK
+        return made
+
+    async def _feed(self):
+        while True:
+            try:
+                self.step()
+            except Exception:
+                logger.exception("Music for room %s could not be handed over", self.publisher.channel_id)
+                await asyncio.sleep(0.5)
+            await asyncio.sleep(0.01)
+
+    async def hear(self, message: dict):
+        kind = message["t"]
+        if kind == "tick":
+            if message["gen"] == self.gen:
+                self.played, self.at = message["played"], message["at"]
+        elif kind == "answer":
+            await self.publisher._send_answer(message["peer"], message["type"], message["sdp"])
+        elif kind == "health":
+            self.health.append(message)
+            if time.monotonic() - self.health_at > 300:
+                self.report()
+
+    def report(self):
+        """How the sound went, in the log: nobody has to remember when it stuttered."""
+        heard = [h for h in self.health if h["listeners"]]
+        self.health, self.health_at = [], time.monotonic()
+        if heard:
+            logger.info("Sound in %s, %d min, %d listeners: %d dips (%d ms); worst line lost %.1f %% in ten seconds, %.1f %% on average, %d ms round trip",
+                        self.publisher.channel_id, round(len(heard) / 6), max(h["listeners"] for h in heard), sum(h["dips"] for h in heard), sum(h["dip_ms"] for h in heard),
+                        max(h["lost"] for h in heard), sum(h["lost"] for h in heard) / len(heard), max(h["trip"] for h in heard))
+
+    async def lost(self):
+        """The sender is gone: join the room anew, and every listener asks for the music again."""
+        self.task.cancel()
+        self.publisher.line = None
+        self.publisher.source.on_flush = None
+        self.publisher.answered.clear()
+        if self.publisher.websocket is not None and not self.publisher.websocket.closed:
+            await self.publisher.websocket.close()
+
+    def close(self):
+        self.report()
+        self.task.cancel()
+        self.sender.lines.pop(self.number, None)
+        self.tell({"t": "close"})
+
+
 class RoomPublisher:
-    def __init__(self, channel_id: str, headers: dict):
+    #: The room's line to the sender process, or None: then the bot sends the music itself.
+    line = None
+
+    def __init__(self, channel_id: str, headers: dict, sender: Sender | None = None):
+        self.sender = sender
+        self.answered = set()
         self.channel_id = channel_id
         self.headers = headers
         self.source = RoomAudioTrack()
@@ -371,7 +656,13 @@ class RoomPublisher:
         self.mix_task = None
         self.last_player = None
         self.karaoke_tasks = {}          # track id -> instrumental prep task
+        self.sung_for = {}               # track id -> what the room was told of it ("key", "melody")
+        # The club's lights while the ordinary player plays (the booth has its own).
+        self.lights = club.Feed()
+        self.source.light = self.lights
+        self.light_socket = None
         self.task = asyncio.create_task(self._run())
+        self.light_task = asyncio.create_task(self._lights())
 
     async def _update_dj(self, session, player: dict):
         """The booth is on air: keep the room's own player out of the way."""
@@ -381,12 +672,16 @@ class RoomPublisher:
             self.mix_key = None
             self.source.dj = session.engine
             logger.info("DJ booth is live in Huddle room %s", self.channel_id)
-        # Someone pressed play on the room player: pause it again, or the
-        # hub would advance through the DJ's queue on its own.
+        # Someone pressed play on the room player. The booth has the room, so
+        # that play is for the booth: a paused set carries on. The room's own
+        # player is parked again, or the hub would run through the DJ's queue.
         if player.get("track") and not player.get("paused"):
             now = time.monotonic()
             if now - getattr(self, "_dj_paused_at", 0) > 3:
                 self._dj_paused_at = now
+                if getattr(session, "paused", False):
+                    session.resume()
+                    logger.info("Play pressed in Huddle room %s: the paused DJ set carries on", self.channel_id)
                 asyncio.create_task(session.pause_hub())
 
     async def update(self, player: dict):
@@ -400,8 +695,16 @@ class RoomPublisher:
         self.last_player = player
         track = player.get("track") or {}
         track_id = track.get("id")
+        if track_id != getattr(self, "_analysis_for", None):
+            # The beat grid AutoMix has for the song, if any: the lights' beat.
+            self._analysis_for = track_id
+            keys = [key for key in _mix_keys(track) if key]
+            self.source.analysis = mixer.cache.get(*keys) if keys else None
+        upcoming = (player.get("queue") or [{}])[0]
+        self.lights.info = {"mode": "player", "next": upcoming.get("title") or None, "mix": self.source.mix_info}
         settings = huddle.settings_for(self.channel_id)
         settings_key = tuple(sorted(settings.items()))
+        self._sing_along(track, bool(settings.get("karaoke_mode") or settings.get("audio_filter") == "karaoke"))
         url = str(track.get("audioUrl") or "")
         instrumental = self._karaoke(player, settings)
         if instrumental:
@@ -422,9 +725,10 @@ class RoomPublisher:
             self._maybe_plan(player, settings)
             return
         # The hub catching up with a transition we already played: the new
-        # song is running from the mix, so don't restart it.
+        # song is running from the mix, so don't restart it. A state_key
+        # cleared on purpose is the opposite: it asks for a restart.
         previous_id = self.state_key[0] if self.state_key else None
-        if (track_id and track_id != previous_id
+        if (track_id and previous_id and track_id != previous_id
                 and track_id == self.source.track_id
                 and not player.get("paused")):
             self.state_key = key
@@ -449,6 +753,7 @@ class RoomPublisher:
             float(track.get("duration") or 0),
             settings,
             track_id,
+            gain_url=str(track.get("audioUrl") or ""),
         )
         self._maybe_plan(player, settings)
 
@@ -493,9 +798,67 @@ class RoomPublisher:
             logger.warning("Karaoke: could not split %r: %s", track.get("title"), error)
             return
         player = self.last_player or {}
+        # The stems are there now, so the melody can be read off them.
+        self.sung_for.get(track.get("id"), set()).discard("melody")
         if (player.get("track") or {}).get("id") == track.get("id") and self.source.dj is None:
             self.state_key = None            # re-sync onto the instrumental
             await self.update(player)
+
+    # ---------------------------------------------------------- singing along
+
+    def _sing_along(self, track: dict, karaoke: bool = False):
+        """Tell the room the song's key and melody, for Hoffle's singing voice,
+        and whether the room is in karaoke mode (a singer may then send the
+        song in time with their voice; see Hoffle's useVoice).
+
+        The key comes from AutoMix's analysis, the melody from the vocal stem
+        (melody.py), so only songs analysed or split have them. Each is sent
+        once per track, as a patch to it (the hub's "resolve").
+        """
+        track_id = track.get("id")
+        if not track_id or not track.get("audioUrl"):
+            return
+        told = self.sung_for.setdefault(track_id, set())
+        if len(self.sung_for) > 50:
+            for old in list(self.sung_for)[:25]:
+                if old != track_id:
+                    self.sung_for.pop(old, None)
+        patch = {}
+        camelot = (self.source.analysis or {}).get("camelot")
+        if camelot and not track.get("key") and "key" not in told:
+            told.add("key")
+            patch["key"] = camelot
+        mode = "karaoke:on" if karaoke else "karaoke:off"
+        if bool(track.get("karaoke")) != karaoke and mode not in told:
+            told.discard("karaoke:off" if karaoke else "karaoke:on")
+            told.add(mode)
+            patch["karaoke"] = karaoke
+        if patch:
+            asyncio.create_task(self._tell_track(track_id, patch))
+        if not track.get("melody") and "melody" not in told:
+            told.add("melody")
+            asyncio.create_task(self._send_melody(track))
+
+    async def _send_melody(self, track: dict):
+        digest = stems.lookup(_mix_keys(track))
+        if not digest:
+            # No stems yet; karaoke mode splits the song, and _prepare_karaoke asks again.
+            return
+        notes = await asyncio.to_thread(melody.melody, digest)
+        if notes:
+            await self._tell_track(track["id"], {"melody": notes})
+
+    async def _tell_track(self, track_id: str, patch: dict):
+        player = self.last_player or {}
+        if (player.get("track") or {}).get("id") != track_id:
+            return                           # moved on already
+        try:
+            await huddle._request("POST", "/api/bot/player", {
+                "channelId": self.channel_id,
+                "action": {"name": "resolve", "trackId": track_id, "track": patch},
+            })
+        except Exception as error:
+            logger.debug("Could not tell room %s about %s: %s", self.channel_id, track_id, error)
 
     # ---------------------------------------------------------------- mixing
 
@@ -542,7 +905,11 @@ class RoomPublisher:
             if not plan:
                 return
             loop = asyncio.get_running_loop()
-            segment = await loop.run_in_executor(None, mixer.render, out_url, in_url, plan)
+            # Each side at its own measured level, the same as the songs around the blend.
+            out_gain, in_gain = lufs.filters_for(out_url), lufs.filters_for(in_url)
+            segment = await loop.run_in_executor(
+                None, lambda: mixer.render(out_url, in_url, plan,
+                                           out_filters=out_gain, in_filters=in_gain))
         except asyncio.CancelledError:
             raise
         except Exception as error:
@@ -563,7 +930,7 @@ class RoomPublisher:
 
         self.source.set_mix({
             "url": out_url, "out_at": plan["out_at"], "segment": segment,
-            "next_url": in_url, "next_resume": plan["in_resume_at"],
+            "next_url": in_url, "next_resume": plan["in_resume_at"], "next_gain": in_gain,
             "next_track_id": upcoming["id"], "on_start": on_start,
         })
         logger.info("AutoMix: %s (%s bars) %r -> %r at %.1fs",
@@ -576,6 +943,15 @@ class RoomPublisher:
             self.mix_task.cancel()
         if self.websocket and not self.websocket.closed:
             await self.websocket.close()
+        if self.light_socket and not self.light_socket.closed:
+            await self.light_socket.close()
+        if self.light_task is not asyncio.current_task():
+            self.light_task.cancel()
+            await asyncio.gather(self.light_task, return_exceptions=True)
+        if self.line is not None:
+            self.source.on_flush = None
+            self.line.close()
+            self.line = None
         for peer in list(self.peers.values()):
             await peer.close()
         self.peers.clear()
@@ -586,6 +962,9 @@ class RoomPublisher:
 
     async def _run(self):
         while self.active:
+            if self.line is None and self.sender is not None and self.sender.wanted() and await self.sender.ready() and self.active:
+                self.line = Line(self.sender, self)
+                self.source.on_flush = self.line.flush
             try:
                 async with aiohttp.ClientSession(headers=self.headers) as session:
                     async with session.ws_connect(
@@ -630,6 +1009,72 @@ class RoomPublisher:
             if self.active:
                 await asyncio.sleep(2)
 
+    def _light_feed(self):
+        """Where the room's light comes from: the booth while it is on air."""
+        engine = self.source.dj
+        if engine is not None and engine.light is not None:
+            return engine.light
+        return self.lights
+
+    async def _lights(self):
+        """The club's light feed (club.py) to the room's hub shard.
+
+        A socket of its own, which the hub keeps out of the room's roster.
+        Light goes out while someone has the club open; told nobody has
+        (club-idle) it waits a few seconds and tries again, or sooner when
+        someone opens it (club-wake). It also hears the crowd (club-crowd:
+        taps of More / Chill and cheers, for Real DJ).
+        """
+        query = urlencode({"room": self.channel_id, "feed": "1"})
+        url = f"{_socket_url()}?{query}"
+        while self.active:
+            try:
+                async with aiohttp.ClientSession(headers=self.headers) as session:
+                    async with session.ws_connect(url, heartbeat=20) as websocket:
+                        self.light_socket = websocket
+                        idle = {"until": 0.0}
+
+                        async def listen():
+                            async for message in websocket:
+                                if message.type != aiohttp.WSMsgType.TEXT:
+                                    if message.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                                        return
+                                    continue
+                                try:
+                                    data = json.loads(message.data)
+                                    kind = data.get("t")
+                                except (ValueError, AttributeError):
+                                    continue
+                                if kind == "club-idle":
+                                    idle["until"] = time.monotonic() + 5
+                                elif kind == "club-wake":
+                                    idle["until"] = 0.0
+                                elif kind == "club-crowd":
+                                    # A tap of More / Chill or a cheer: Real DJ hears it (club.Crowd).
+                                    club.crowd(self.channel_id).hear(data.get("kind"), data.get("by"), data.get("people"))
+
+                        reader = asyncio.create_task(listen())
+                        try:
+                            while self.active and not websocket.closed and not reader.done():
+                                await asyncio.sleep(club.SEND_EVERY)
+                                feed = self._light_feed()
+                                feed.wanted = time.monotonic() >= idle["until"]
+                                messages = feed.take()
+                                if not messages or not feed.wanted:
+                                    continue
+                                for message in messages:
+                                    await websocket.send_str(club.wire(message))
+                        finally:
+                            reader.cancel()
+            except asyncio.CancelledError:
+                break
+            except Exception as error:
+                if self.active:
+                    logger.debug("Club lights for %s reconnecting: %s", self.channel_id, error)
+            self.light_socket = None
+            if self.active:
+                await asyncio.sleep(3)
+
     async def _message(self, payload: dict):
         if payload.get("t") != "signal":
             return
@@ -644,6 +1089,13 @@ class RoomPublisher:
             await self._candidate(remote_id, data["candidate"])
 
     async def _answer(self, remote_id: str, description: dict):
+        if self.line is not None:
+            if len(self.answered) > 500:
+                self.answered.clear()
+            self.answered.add(remote_id)
+            self.line.tell({"t": "answer", "peer": remote_id, "sdp": description["sdp"], "type": description["type"],
+                            "candidates": self.pending_candidates.pop(remote_id, [])})
+            return
         peer = self.peers.get(remote_id)
         if peer is None or peer.connectionState in ("closed", "failed"):
             peer = RTCPeerConnection()
@@ -656,37 +1108,12 @@ class RoomPublisher:
                     if self.peers.get(remote_id) is peer:
                         self.peers.pop(remote_id, None)
 
-        await peer.setRemoteDescription(
-            RTCSessionDescription(
-                sdp=description["sdp"],
-                type=description["type"],
-            )
-        )
-        # Reuse the offer's first audio m-line for the music stream and reject
-        # every incoming media section. The bot is permanently deafened but
-        # never muted: it sends music and receives no microphones/screens.
-        music_attached = False
-        for transceiver in peer.getTransceivers():
-            if transceiver.kind == "audio" and not music_attached:
-                transceiver.direction = "sendonly"
-                if transceiver.sender.track is None:
-                    transceiver.sender.replaceTrack(
-                        self.relay.subscribe(self.source)
-                    )
-                music_attached = True
-            else:
-                transceiver.direction = "inactive"
-                if transceiver.sender.track is not None:
-                    transceiver.sender.replaceTrack(None)
-        if not music_attached:
-            peer.addTransceiver(
-                self.relay.subscribe(self.source),
-                direction="sendonly",
-            )
-        for candidate in self.pending_candidates.pop(remote_id, []):
-            await peer.addIceCandidate(candidate)
-        answer = await peer.createAnswer()
-        await peer.setLocalDescription(answer)
+        await huddle_rtc.answer(peer, {**description, "candidates": self.pending_candidates.pop(remote_id, [])}, lambda: self.relay.subscribe(self.source))
+        await self._send_answer(remote_id, peer.localDescription.type, peer.localDescription.sdp)
+
+    async def _send_answer(self, remote_id: str, kind: str, sdp: str):
+        if self.websocket is None:
+            return
         await self.websocket.send_json(
             {
                 "t": "signal",
@@ -694,27 +1121,27 @@ class RoomPublisher:
                 "data": {
                     "kind": "answer",
                     "description": {
-                        "type": peer.localDescription.type,
-                        "sdp": peer.localDescription.sdp,
+                        "type": kind,
+                        "sdp": sdp,
                     },
                 },
             }
         )
 
     async def _candidate(self, remote_id: str, raw: dict):
-        candidate_text = raw.get("candidate") or ""
-        if not candidate_text:
+        if not raw.get("candidate"):
             return
-        if candidate_text.startswith("candidate:"):
-            candidate_text = candidate_text[len("candidate:") :]
-        candidate = candidate_from_sdp(candidate_text)
-        candidate.sdpMid = raw.get("sdpMid")
-        candidate.sdpMLineIndex = raw.get("sdpMLineIndex")
+        if self.line is not None:
+            if remote_id in self.answered:
+                self.line.tell({"t": "candidate", "peer": remote_id, "candidate": raw})
+            else:
+                self.pending_candidates.setdefault(remote_id, []).append(raw)
+            return
         peer = self.peers.get(remote_id)
         if peer and peer.remoteDescription:
-            await peer.addIceCandidate(candidate)
+            await huddle_rtc.add_candidate(peer, raw)
         else:
-            self.pending_candidates.setdefault(remote_id, []).append(candidate)
+            self.pending_candidates.setdefault(remote_id, []).append(raw)
 
 
 def keep_audio_loop_responsive():
@@ -735,16 +1162,49 @@ def keep_audio_loop_responsive():
     logger.info("Audio loop: 0.5 ms thread switching, %d startup objects frozen out of GC", gc.get_freeze_count())
 
 
+#: Autoplay picks a song in the last 75 s of the one playing. Each try costs a
+#: YouTube lookup, so a room gets this many per song, this far apart, and then
+#: waits for the next song.
+AUTOPLAY_TRIES = 3
+AUTOPLAY_WAITS = (15, 30)
+#: Picks a room could not play, so the next try asks for something else.
+AUTOPLAY_SKIP_KEEP = 50
+
+#: Forget which file each track uses past this many, so it cannot grow forever.
+TRACK_FILES_KEEP = 5000
+
+
+def hoffle_query(song) -> str:
+    """What to ask Hoffle for: it streams through yt-dlp, which cannot open a
+    file on this disk, so a library song goes by its YouTube id, or else its name."""
+    if song.source_type != "local":
+        return song.url
+    video_id = huddle.library_video_id(song.url)
+    if video_id:
+        return f"https://www.youtube.com/watch?v={video_id}"
+    return f"{song.artist or ''} {song.title}".strip()
+
+
 class HuddleVoiceManager:
-    def __init__(self, cog=None, song_class=None):
+    def __init__(self, cog=None, song_class=None, download_of=None):
         self.headers = {
             "Authorization": f"Bearer {config.HUDDLE_BOT_TOKEN}",
             "Accept": "application/json",
         }
         self.publishers = {}
+        self.sender = Sender()
         self.cog = cog
         self.song_class = song_class
+        #: link -> the file we already have for it, or None
+        self.download_of = download_of
+        #: track id -> the file it plays from, or None. Decided once per track,
+        #: so a download finishing halfway through a song cannot restart it.
+        self.track_files = {}
         self.autoplay_tasks = {}
+        #: channel id -> {"track", "tries", "at"}: the song a room is failing to follow
+        self.autoplay_retries = {}
+        #: channel id -> the Songs it could not play
+        self.autoplay_skipped = {}
         self.resolve_tasks = {}
         self.recorded_tracks = {}
         #: channel id -> the room's raw hub player, refreshed every poll
@@ -772,9 +1232,11 @@ class HuddleVoiceManager:
         for publisher in list(self.publishers.values()):
             await publisher.stop()
         self.publishers.clear()
+        await self.sender.stop()
         for task in self.autoplay_tasks.values():
             task.cancel()
         self.autoplay_tasks.clear()
+        self.autoplay_retries.clear()
 
     async def _run(self):
         timeout = aiohttp.ClientTimeout(total=10)
@@ -873,6 +1335,7 @@ class HuddleVoiceManager:
         for server in data.get("servers") or []:
             for room in server.get("voiceChannels") or []:
                 player = room.get("player") or {}
+                await self._use_downloads(player)
                 players[room["id"]] = player
                 if player.get("track"):
                     self._resolve_upcoming(room["id"], player)
@@ -896,9 +1359,41 @@ class HuddleVoiceManager:
         for channel_id, player in active.items():
             publisher = self.publishers.get(channel_id)
             if publisher is None:
-                publisher = RoomPublisher(channel_id, self.headers)
+                publisher = RoomPublisher(channel_id, self.headers, self.sender)
                 self.publishers[channel_id] = publisher
             await publisher.update(player)
+
+    async def _use_downloads(self, player: dict):
+        """Point a room's songs at the files we already have, so they play from disk.
+
+        Done here, as the room's state arrives, so everything after it (the player,
+        AutoMix, karaoke, the DJ booth) sees one source for a song. A placeholder is
+        left alone: Hoffle has to resolve it first, and that finds the download too.
+        """
+        tracks = [track for track in [player.get("track"), *(player.get("queue") or [])] if track]
+        unseen = [track for track in tracks if track.get("audioUrl") and track.get("id") not in self.track_files]
+        if unseen:
+            if len(self.track_files) > TRACK_FILES_KEEP:
+                self.track_files.clear()
+            self.track_files.update(await asyncio.to_thread(self._find_downloads, unseen))
+        for track in tracks:
+            audio = str(track.get("audioUrl") or "")
+            path = self.track_files.get(track.get("id"))
+            if audio and path:
+                track["hubAudioUrl"] = audio
+                track["audioUrl"] = path
+            elif audio.startswith(huddle.LIBRARY_AUDIO):
+                track["audioUrl"] = ""  # the file has gone: _resolve_upcoming asks Hoffle again
+
+    def _find_downloads(self, tracks: list) -> dict:
+        found = {}
+        for track in tracks:
+            try:
+                found[track.get("id")] = self.download_of(track.get("pageUrl")) if self.download_of else None
+            except Exception as error:
+                logger.warning("Could not look for a download of %r: %s", track.get("title"), error)
+                found[track.get("id")] = None
+        return found
 
     async def _observe_room(self, channel_id: str, player: dict):
         track = player.get("track") or {}
@@ -908,8 +1403,12 @@ class HuddleVoiceManager:
             huddle.record_play(channel_id, track)
 
         settings = huddle.settings_for(channel_id)
-        if not settings.get("autoplay") or player.get("queue"):
+        radio = settings.get("radio")
+        if not (settings.get("autoplay") or radio) or player.get("queue"):
             return
+        session = dj.sessions.get(huddle.PREFIX + channel_id) if radio else None
+        if session and session.live:
+            return  # the booth picks its own songs (its own mood stations)
         duration = float(track.get("duration") or 0)
         if not duration:
             return
@@ -924,13 +1423,43 @@ class HuddleVoiceManager:
         existing = self.autoplay_tasks.get(channel_id)
         if existing and not existing.done():
             return
+        retry = self.autoplay_retries.get(channel_id)
+        if retry and retry["track"] == track_id and (
+            retry["tries"] >= AUTOPLAY_TRIES or time.monotonic() < retry["at"]
+        ):
+            return
         self.autoplay_tasks[channel_id] = asyncio.create_task(
-            self._queue_autoplay(channel_id, track)
+            self._fill_queue(channel_id, player, track, bool(radio))
         )
 
-    async def _queue_autoplay(self, channel_id: str, track: dict):
-        if not self.cog or not self.song_class:
+    async def _fill_queue(self, channel_id: str, player: dict, track: dict, radio: bool):
+        """One try at the next song. A failed one is counted against the song playing."""
+        if radio:
+            queued = await self._queue_radio(channel_id, player)
+        else:
+            queued = await self._queue_autoplay(channel_id, track)
+        if queued:
+            self.autoplay_retries.pop(channel_id, None)
             return
+        track_id = track.get("id")
+        retry = self.autoplay_retries.get(channel_id)
+        tries = retry["tries"] + 1 if retry and retry["track"] == track_id else 1
+        wait = AUTOPLAY_WAITS[min(tries, len(AUTOPLAY_WAITS)) - 1]
+        self.autoplay_retries[channel_id] = {"track": track_id, "tries": tries, "at": time.monotonic() + wait}
+
+    async def _queue_radio(self, channel_id: str, player: dict) -> bool:
+        """The room's mood radio (huddle.radio_next) wins over Smart Autoplay: one more song from its station."""
+        try:
+            return bool(await huddle.radio_next(huddle.PREFIX + channel_id, player))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("Huddle radio failed for %s: %s", channel_id, error)
+            return False
+
+    async def _queue_autoplay(self, channel_id: str, track: dict) -> bool:
+        if not self.cog or not self.song_class:
+            return False
         try:
             guild = SimpleNamespace(
                 id=huddle.PREFIX + channel_id,
@@ -961,19 +1490,27 @@ class HuddleVoiceManager:
             player.autoplay = True
             player.artist_diversity = bool(settings.get("artist_diversity"))
             player.vibe_match = bool(settings.get("vibe_match"))
-            recommendation = await self.cog.pick_autoplay_recommendation(player)
-            if recommendation:
+            skipped = self.autoplay_skipped.setdefault(channel_id, deque(maxlen=AUTOPLAY_SKIP_KEEP))
+            recommendation = await self.cog.pick_autoplay_recommendation(player, skip=skipped)
+            if not recommendation:
+                return False
+            try:
                 await huddle.play(
                     huddle.PREFIX + channel_id,
-                    recommendation.url,
+                    hoffle_query(recommendation),
                     requested_by="Smart Autoplay",
                 )
-                logger.info(
-                    "Queued Huddle autoplay for %s: %s",
-                    channel_id,
-                    recommendation.title,
-                )
+            except Exception:
+                skipped.append(recommendation)
+                raise
+            logger.info(
+                "Queued Huddle autoplay for %s: %s",
+                channel_id,
+                recommendation.title,
+            )
+            return True
         except asyncio.CancelledError:
             raise
         except Exception as error:
             logger.warning("Huddle autoplay failed for %s: %s", channel_id, error)
+            return False

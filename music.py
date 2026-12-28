@@ -19,6 +19,8 @@ import json
 import random
 import logging
 import logging.handlers
+import atexit
+import queue
 import glob
 import math
 import threading
@@ -26,11 +28,13 @@ import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
 
+import albums
 import config
 import dj
 import mixer
+import stations
 import stems
-from storage import SQLiteDocumentStore, load_json, save_json
+from storage import SQLiteDocumentStore, load_json, save_json, share_with_group
 
 # Setup musics folder for downloaded songs
 BOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -38,19 +42,30 @@ DATA_DIR = os.getenv("DATA_DIR") or BOT_DIR
 MUSICS_FOLDER = os.path.join(DATA_DIR, 'musics')
 TEMP_DOWNLOAD_FOLDER = os.path.join(tempfile.gettempdir(), 'musicbot-downloads')
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.handlers.RotatingFileHandler(
-            os.path.join(DATA_DIR, 'musicbot.log'), maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
-        ),
-        logging.StreamHandler()
-    ]
-)
+# Log lines are written by a background thread, never on the event loop. Writing them in place
+# froze the loop that sends room audio whenever the hard disk was busy: a single log write
+# stalled it for up to 19 s (93 stalls in Nov 2026, more than any other cause).
+_log_format = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+_log_outputs = [
+    logging.handlers.RotatingFileHandler(
+        os.path.join(DATA_DIR, 'musicbot.log'), maxBytes=10 * 1024 * 1024, backupCount=3, encoding='utf-8'
+    ),
+    logging.StreamHandler(),
+]
+for _handler in _log_outputs:
+    _handler.setFormatter(_log_format)
+_log_queue = queue.SimpleQueue()
+_log_listener = logging.handlers.QueueListener(_log_queue, *_log_outputs, respect_handler_level=True)
+_log_listener.start()
+atexit.register(_log_listener.stop)
+_log_handoff = logging.handlers.QueueHandler(_log_queue)
+_log_handoff.setFormatter(logging.Formatter("%(message)s"))   # the writer thread adds time, name and level
+logging.basicConfig(level=logging.INFO, handlers=[_log_handoff])
 logger = logging.getLogger('MusicBot')
 STATE_DB_FILE = os.path.join(DATA_DIR, 'musicbot.sqlite3')
 state_store = SQLiteDocumentStore(STATE_DB_FILE, logger)
+if share_with_group(os.path.join(DATA_DIR, 'lyrics'), logger):
+    logger.info("Made older lyrics cache files readable by the bot's group")
 
 try:
     os.makedirs(MUSICS_FOLDER, exist_ok=True)
@@ -1088,6 +1103,12 @@ def extract_youtube_video_id(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
+def download_of(url: str) -> Optional[str]:
+    """The file we already have for a YouTube link, if any."""
+    video_id = extract_youtube_video_id(url or '')
+    return find_cached_song(video_id) if video_id else None
+
+
 def normalize_youtube_url(url: str) -> str:
     """Strip playlist/share junk (list=, si=, index=...) down to a canonical watch URL."""
     video_id = extract_youtube_video_id(url)
@@ -1722,7 +1743,7 @@ class MusicControlView(View):
             return
 
         await interaction.response.defer(ephemeral=True)
-        lyrics_data = await cog._fetch_synced_lyrics_for_song(player.current)
+        lyrics_data = await cog._fetch_synced_lyrics_for_song(player.current, fresh=True)
         if not lyrics_data or not lyrics_data.get('lines'):
             await interaction.followup.send(
                 f"🎤 No synced lyrics found for **{player.current.title}**.", ephemeral=True
@@ -1866,6 +1887,75 @@ class HistoryReplayView(View):
     def __init__(self, cog, guild_id: int, songs: list[Song]):
         super().__init__(timeout=180)
         self.add_item(HistoryReplaySelect(cog, guild_id, songs))
+
+
+class LongHistoryView(View):
+    """/longhistory: the last 250 plays, 25 per page, with a replay picker for the page shown."""
+    PAGE_SIZE = 25
+
+    def __init__(self, cog, guild_id: int, songs: list[Song]):
+        super().__init__(timeout=600)
+        self.cog = cog
+        self.guild_id = guild_id
+        self.songs = songs
+        self.page = 0
+        self.pages = max(1, math.ceil(len(songs) / self.PAGE_SIZE))
+        self._rebuild()
+
+    def _page_songs(self) -> list[Song]:
+        start = self.page * self.PAGE_SIZE
+        return self.songs[start:start + self.PAGE_SIZE]
+
+    def embed(self) -> discord.Embed:
+        start = self.page * self.PAGE_SIZE
+        lines = []
+        for i, song in enumerate(self._page_songs(), start + 1):
+            title = song.title if len(song.title) <= 55 else song.title[:52] + "..."
+            artist = (f" — {song.artist}" if song.artist
+                      and self.cog._artist_key(song.artist) not in self.cog._artist_key(title) else "")
+            when = f" • <t:{song.played_at}:R>" if song.played_at else ""
+            lines.append(f"**{i}.** {title}{artist} `{song.duration}`{when}")
+        description = "\n".join(lines)
+        if len(description) > 4096:
+            description = description[:4093] + "..."
+        embed = discord.Embed(
+            title="📜 Long listening history",
+            description=description,
+            color=discord.Color.from_rgb(124, 92, 255),
+        )
+        unique = len({song.url for song in self.songs})
+        embed.set_author(name=f"{len(self.songs)} tracks played • {unique} unique")
+        embed.set_footer(text=f"Page {self.page + 1}/{self.pages} • choose a track below to queue it again")
+        return embed
+
+    def _rebuild(self):
+        self.clear_items()
+        prev_button = Button(emoji="◀️", style=discord.ButtonStyle.secondary,
+                             disabled=self.page == 0, row=1)
+        next_button = Button(emoji="▶️", style=discord.ButtonStyle.secondary,
+                             disabled=self.page >= self.pages - 1, row=1)
+        prev_button.callback = self._prev
+        next_button.callback = self._next
+        replay = HistoryReplaySelect(self.cog, self.guild_id, self._page_songs())
+        # Keep the numbering in the picker matching the page, not restarting at 1
+        start = self.page * self.PAGE_SIZE
+        for offset, option in enumerate(replay.options):
+            option.label = f"{start + offset + 1}. {self._page_songs()[offset].title}"[:100]
+        replay.row = 0
+        self.add_item(replay)
+        self.add_item(prev_button)
+        self.add_item(next_button)
+
+    async def _turn(self, interaction: discord.Interaction, delta: int):
+        self.page = max(0, min(self.pages - 1, self.page + delta))
+        self._rebuild()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    async def _prev(self, interaction: discord.Interaction):
+        await self._turn(interaction, -1)
+
+    async def _next(self, interaction: discord.Interaction):
+        await self._turn(interaction, 1)
 
 
 class ServerInviteSelect(discord.ui.Select):
@@ -2087,6 +2177,8 @@ class MusicPlayer:
         self.web_playlist_started_at: float = 0.0
         self._suppress_after = False  # Set during /seek so after_playing doesn't advance the queue
         self.autoplay = False  # Keep playing related music when the queue runs out
+        self.radio = None  # A mood radio station (stations.py id): autoplay then plays its songs, forever
+        self.autoplay_before_radio = False  # what autoplay goes back to when the radio stops
         # When enabled, Smart Autoplay changes to a related artist after three
         # consecutive tracks by the same artist. This is a persistent,
         # per-server preference managed by MusicCog.
@@ -2100,6 +2192,7 @@ class MusicPlayer:
         self.sleep_timer_task: Optional[asyncio.Task] = None
         self.sleep_timer_ends_at: Optional[float] = None  # unix time, for display
         self.history = deque(maxlen=25)  # Recently played songs, newest first
+        self.long_history = deque(maxlen=250)  # Same, kept longer for /longhistory
         self.audio_filter: Optional[str] = None  # Active /filter preset name
         self.crossfade_seconds = 0  # Fade in/out duration between songs (0 = off)
         self.skip_votes = set()  # User IDs that voted to skip the current song
@@ -2754,6 +2847,7 @@ class MusicPlayer:
             if not self.history or self.history[0].url != self.current.url:
                 self.current.played_at = int(time.time())
                 self.history.appendleft(self.current)
+                self.long_history.appendleft(self.current)
 
             # Record in persistent listening stats (skip bot-requested plays
             # so 24/7 mode and autoplay don't drown out real requests)
@@ -3276,6 +3370,39 @@ class FakeInteraction:
         self.followup = FakeFollowup(ctx)
 
 
+#: Emoji and other pictographs in upload titles ("Imagine🎶", flags).
+TITLE_PICTOGRAPHS = re.compile('[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200d]+')
+#: Quality and performance tails that are no part of a song's name.
+TITLE_TAILS = re.compile(
+    r'(?:\s+(?:full\s+)?(?:hq|hd|4k|1080p|720p|stereo)\b'
+    r'|\s+(?:\d{4}\s+)?canl[ıi]\s+performans\b'
+    r'|\s+live\s+(?:at|on|from)\b.*)+$', re.IGNORECASE)
+#: A whole title part that is only a version ("Song - Cover", "Song - Live").
+LYRICS_VERSION_ONLY = re.compile(
+    r'(?:\w+\s+)?(?:cover|live|remix|acoustic|akustik|instrumental|karaoke)', re.IGNORECASE)
+
+
+def tidy_song_title(title):
+    """An upload's title down to its "Artist - Song": what follows a "|" only
+    describes it (a show, a country, a year: "Slimane - Mon Amour | Eurovision
+    2024", "hayat | canlı akustik"), and emoji, a leading @, quotes and quality
+    or live-performance tails go too."""
+    text = TITLE_PICTOGRAPHS.sub(' ', str(title or ''))
+    segments = [part.strip() for part in re.split(r'\s+\|\s+', text) if part.strip()]
+    if segments:
+        text = segments[0]
+    text = re.sub(r'(^|\s)@(?=\w)', r'\1', text)
+    text = re.sub(r'[“”"]', '', text)
+    text = TITLE_TAILS.sub('', text.strip())
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+#: A last title part that names a version, not a song ("Artist - Song - Live").
+LYRICS_VERSION_WORDS = re.compile(
+    r'\b(?:remix|mix|edit|version|cover|acoustic|akustik|remaster(?:ed)?|live|canl[ıi]|instrumental|karaoke|slowed|sped up)\b',
+    re.IGNORECASE)
+
+
 class MusicCog(commands.Cog):
     """Music commands cog"""
 
@@ -3326,6 +3453,8 @@ class MusicCog(commands.Cog):
             'loop': player.loop,
             'loop_queue': player.loop_queue,
             'autoplay': player.autoplay,
+            'radio': player.radio,
+            'autoplay_before_radio': player.autoplay_before_radio,
             'artist_diversity': player.artist_diversity,
             'vibe_match': player.vibe_match,
             'audio_filter': player.audio_filter,
@@ -3348,6 +3477,8 @@ class MusicCog(commands.Cog):
             player.loop = bool(settings.get('loop', False))
             player.loop_queue = bool(settings.get('loop_queue', False))
             player.autoplay = bool(settings.get('autoplay', False))
+            player.radio = settings.get('radio') if player.autoplay and settings.get('radio') in stations.STATIONS else None
+            player.autoplay_before_radio = bool(settings.get('autoplay_before_radio', False))
             player.artist_diversity = bool(settings.get('artist_diversity', True))
             player.vibe_match = bool(settings.get('vibe_match', True))
             audio_filter = settings.get('audio_filter')
@@ -3395,17 +3526,34 @@ class MusicCog(commands.Cog):
             stem = re.sub(r'\s*-?\s*\[[0-9A-Za-z_-]{11}\]$', '', stem).strip()
             title, artist = parse_local_song_name(path)
             if text == stem.lower() or text == title.lower():
-                duration_seconds = _probe_duration_seconds(path)
-                logger.info(f"📁 Playing from library: {title}")
-                return Song(
-                    title=title,
-                    url=path,
-                    duration=self.format_duration(duration_seconds) if duration_seconds else 'Unknown',
-                    requester=requester,
-                    source_type='local',
-                    artist=artist
-                )
+                return self._library_song(path, requester)
         return None
+
+    def _download_for_link(self, query: str, requester) -> Optional[Song]:
+        """A YouTube link to a song already on disk, without asking YouTube.
+
+        Blocking (library index + ffprobe): call from an executor.
+        """
+        path = download_of(query)
+        return self._library_song(path, requester) if path else None
+
+    def _library_song(self, path: str, requester) -> Song:
+        title, artist = parse_local_song_name(path)
+        duration_seconds = _probe_duration_seconds(path)
+        logger.info(f"📁 Playing from library: {title}")
+        return Song(
+            title=title,
+            url=path,
+            duration=self.format_duration(duration_seconds) if duration_seconds else 'Unknown',
+            requester=requester,
+            source_type='local',
+            artist=artist
+        )
+
+    @staticmethod
+    def downloaded_video_id(url: str) -> Optional[str]:
+        """The id of a YouTube link we have the file for."""
+        return extract_youtube_video_id(url or '') if download_of(url) else None
 
     @staticmethod
     def _artist_key(value: Optional[str]) -> str:
@@ -3689,8 +3837,53 @@ class MusicCog(commands.Cog):
         )
         return song
 
-    async def pick_autoplay_recommendation(self, player: MusicPlayer) -> Optional[Song]:
-        """Rank local and catalogue candidates in one explainable pool."""
+    def set_radio(self, player: MusicPlayer, station: Optional[str]):
+        """Turn a mood radio on (a stations.STATIONS id) or off (None). It rides Smart Autoplay: on, autoplay is on
+        and every pick comes from the station; off, autoplay goes back to what it was before."""
+        station = station if station in stations.STATIONS else None
+        if station and not player.radio:
+            player.autoplay_before_radio = player.autoplay
+        elif not station and player.radio:
+            player.autoplay = player.autoplay_before_radio
+        player.radio = station
+        if station:
+            player.autoplay = True
+        player._autoplay_candidate = None   # a pick prepared for the old mood
+        player._autoplay_candidate_for_key = None
+        if player.autoplay:
+            player.schedule_autoplay_prefetch()
+        else:
+            player.cancel_autoplay_prefetch()
+        self.save_player_settings(player)
+
+    async def _radio_song(self, player: MusicPlayer) -> Optional[Song]:
+        """The next song of the player's mood radio: the next of this server's shuffled lap through the station
+        (stations.radio_next), skipping what it heard lately or disliked, looked up so it has its length and art.
+        A few tries, in case a video is gone."""
+        heard = ([player.current] if player.current else []) + list(player.queue) + list(player.long_history)
+        recent = [value for song in heard for value in (song.url, song.title)]
+        disliked_urls, _titles, _artists = self._dislike_index(player.guild.id)
+        for _ in range(3):
+            pick = await asyncio.to_thread(stations.radio_next, player.guild.id, player.radio, recent, disliked_urls)
+            if not pick:
+                return None
+            vid, _title = pick
+            song = await self.process_youtube(f"https://www.youtube.com/watch?v={vid}", player.guild.me)
+            if song:
+                song.autoplay = True
+                song.autoplay_reason = f"📻 {stations.label(player.radio)} radio"
+                return song
+            recent.insert(0, vid)
+        return None
+
+    async def pick_autoplay_recommendation(self, player: MusicPlayer, skip=()) -> Optional[Song]:
+        """Rank local and catalogue candidates in one explainable pool.
+
+        `skip` is more songs not to offer, alongside what just played."""
+        if getattr(player, 'radio', None):
+            song = await self._radio_song(player)
+            if song:
+                return song
         seed = player.current or (player.history[0] if player.history else None)
         artist = self._song_artist(seed)
         if not artist:
@@ -3698,9 +3891,10 @@ class MusicCog(commands.Cog):
         station = await self._autoplay_station(artist)
         seed_key = self._artist_key(artist)
         related_keys = {self._artist_key(item.get('artist')) for item in station}
-        recent_urls = {song.url for song in player.history}
+        avoid = [*player.history, *skip]
+        recent_urls = {song.url for song in avoid}
         recent_titles = {self._feedback_title_key(song.title, self._song_artist(song))
-                         for song in player.history}
+                         for song in avoid}
         listener_ids = self._listener_user_ids(player)
         guild_id = player.guild.id
         hard_dis_urls, hard_dis_titles, listener_dis_artists = self._dislike_index(
@@ -3866,7 +4060,7 @@ class MusicCog(commands.Cog):
             else:
                 song = await self._resolve_autoplay_match(candidate, player.guild.me)
                 if (not song or not song.url
-                        or self._autoplay_song_is_recent(song, player.history)):
+                        or self._autoplay_song_is_recent(song, avoid)):
                     continue
             song.autoplay_score = round(candidate['score'], 1)
             song.autoplay_reason = '; '.join(candidate['components'][:8])
@@ -3880,7 +4074,7 @@ class MusicCog(commands.Cog):
         # candidate stop the radio. These remain anchored to the seed artist.
         for suffix in ('official audio', 'deep cut official audio', 'radio mix'):
             song = await self.process_youtube(f"{artist} {suffix}", player.guild.me)
-            if song and not self._autoplay_song_is_recent(song, player.history):
+            if song and not self._autoplay_song_is_recent(song, avoid):
                 song.artist = song.artist or artist
                 song.autoplay = True
                 song.autoplay_reason = 'artist fallback after candidate resolution failures'
@@ -3890,7 +4084,7 @@ class MusicCog(commands.Cog):
         if genre:
             song = await self.process_youtube(
                 f"{genre} music discovery official audio", player.guild.me)
-            if song and not self._autoplay_song_is_recent(song, player.history):
+            if song and not self._autoplay_song_is_recent(song, avoid):
                 song.autoplay = True
                 song.autoplay_reason = f'{genre} session fallback after related tracks failed'
                 song.autoplay_traits = ('artist:change', f'genre:{genre}')
@@ -4109,6 +4303,10 @@ class MusicCog(commands.Cog):
                 )
                 songs_added.append(song)
             
+            # Deezer album link (what /album and the web player's album search hand out)
+            elif query and albums.album_id(query):
+                _album, songs_added = await self.album_collection(query, interaction.user)
+
             # Spotify URL
             elif query and ('spotify.com' in query or 'spotify:' in query):
                 # Check if it's a playlist or album (these need API credentials)
@@ -4285,6 +4483,7 @@ class MusicCog(commands.Cog):
                 return
 
             for song in reversed(songs_added):
+                song.play_next = True       # the DJ booth plays it next too, not when it fits (dj.py)
                 player.queue.appendleft(song)
 
             vc = interaction.guild.voice_client
@@ -4334,6 +4533,72 @@ class MusicCog(commands.Cog):
             app_commands.Choice(name=name[:100], value=name[:100])
             for name in suggestions
         ]
+
+    @app_commands.command(name="album", description="Find an album by name and queue all of it, in album order")
+    @app_commands.describe(
+        album="Album name (pick from the list, or type it and the best match is used)",
+        next="Play it right after the current song instead of at the end of the queue"
+    )
+    async def album(self, interaction: discord.Interaction, album: str, next: bool = False):
+        await interaction.response.defer()
+        if not await self.ensure_voice(interaction):
+            return
+        player = self.get_player(interaction.guild)
+        player.last_message_channel = interaction.channel
+        try:
+            ref = album
+            if not albums.album_id(ref):
+                found = await albums.search_albums(album, limit=1, years=False)
+                if not found:
+                    await interaction.followup.send(f"❌ No album found for **{album[:100]}**.")
+                    return
+                ref = found[0]['url']
+            payload, songs = await self.album_collection(ref, interaction.user)
+            if next:
+                for song in reversed(songs):
+                    song.play_next = True
+                    player.queue.appendleft(song)
+            else:
+                player.queue.extend(songs)
+
+            vc = interaction.guild.voice_client
+            started = False
+            if vc and not vc.is_playing() and not vc.is_paused() and not player._play_next_running:
+                await player.play_next()
+                started = bool(player.current)
+            embed = discord.Embed(
+                title="💿 Album " + ("playing" if started else "next" if next else "added to the queue"),
+                description=f"**{payload['name']}**" + (f" — {payload['artist']}" if payload.get('artist') else ""),
+                color=discord.Color.green()
+            )
+            embed.add_field(name="Songs", value=str(len(songs)), inline=True)
+            if payload.get('year'):
+                embed.add_field(name="Year", value=str(payload['year']), inline=True)
+            if payload.get('cover'):
+                embed.set_thumbnail(url=payload['cover'])
+            await interaction.followup.send(embed=embed)
+        except albums.AlbumError as e:
+            await interaction.followup.send(f"❌ Album search is not answering right now ({e}). Try again in a moment.")
+        except Exception as e:
+            await interaction.followup.send(f"❌ Error: {str(e)}")
+            logger.error(f"Album command failed: {e}", exc_info=True)
+
+    @album.autocomplete('album')
+    async def album_autocomplete(self, interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        if len(current.strip()) < 2:
+            return []
+        try:
+            found = await asyncio.wait_for(albums.search_albums(current, limit=10, years=False), timeout=2.5)
+        except Exception:
+            return []
+        choices = []
+        for item in found:
+            label = f"{item['title']} — {item['artist']}"
+            details = ', '.join(part for part in (str(item['year'] or ''), f"{item['tracks']} songs" if item['tracks'] else '') if part)
+            if details:
+                label = f"{label} ({details})"
+            choices.append(app_commands.Choice(name=label[:100], value=item['url']))
+        return choices
 
     def _pick_search_entry(self, query: str, entries: list) -> Optional[dict]:
         """Pick the best search result, avoiding accidental TV episodes / 10-hour loops.
@@ -4576,6 +4841,7 @@ class MusicCog(commands.Cog):
                 continue
             album_images = (track.get('album') or {}).get('images') or []
             normalized.append({
+                'name': title,
                 'title': f'{title} — {artists}' if artists else title,
                 'search_query': f'{title} {artists}'.strip(),
                 'artists': artist_names,
@@ -4597,6 +4863,10 @@ class MusicCog(commands.Cog):
         payload = await loop.run_in_executor(
             None, lambda: self._blocking_spotify_collection(url, limit)
         )
+        return payload, self._collection_songs(payload, requester)
+
+    def _collection_songs(self, payload: dict, requester) -> list[Song]:
+        """Lazy queue entries (found on YouTube as they come up), in the collection's order."""
         songs = []
         for track in payload['tracks']:
             duration_ms = track.get('duration_ms')
@@ -4610,12 +4880,25 @@ class MusicCog(commands.Cog):
                 thumbnail=track.get('thumbnail'),
                 artist=', '.join(track.get('artists') or []) or None,
             ))
+        return songs
+
+    async def album_collection(self, ref: str, requester, limit: int = albums.MAX_TRACKS) -> tuple[dict, list[Song]]:
+        """A whole album from a Deezer or Spotify album link, every song in album order."""
+        identifier = albums.album_id(ref)
+        if identifier:
+            payload = await albums.fetch_album(identifier, limit)
+            return payload, self._collection_songs(payload, requester)
+        payload, songs = await self.spotify_collection(ref, requester, limit=limit)
+        if payload['kind'] != 'album':
+            raise ValueError('That link is not an album.')
         return payload, songs
 
     async def process_spotify_playlist_fast(self, url: str, requester: discord.Member) -> tuple[list[Song], int]:
         """Resolve a Spotify collection to lazy YouTube-search queue entries."""
         try:
-            payload, songs = await self.spotify_collection(url, requester, limit=50)
+            # An album is one piece of music: all of it, not just the first 50.
+            is_album = bool(re.search(r'album', str(url), re.IGNORECASE))
+            payload, songs = await self.spotify_collection(url, requester, limit=200 if is_album else 50)
             logger.info("Loaded Spotify %s %s (%s/%s tracks)",
                         payload['kind'], payload['name'], len(songs), payload['total'])
             return songs, payload['total']
@@ -5092,9 +5375,52 @@ class MusicCog(commands.Cog):
         artists = self._lyrics_artist_candidates_for_song(song)
         return artists[0] if artists else None
 
+    def _musixmatch_terms(self, query: str, artist: Optional[str] = None) -> tuple[str, Optional[str]]:
+        """The one (song, artist) pair to ask Musixmatch about.
+
+        Each question spends a request from a small monthly plan, so the
+        title is tidied harder than for lrclib: file extensions, every bracket
+        tag, "feat." credits and upload-channel suffixes go, and an
+        "Artist - Song" title wins over an unrelated upload channel.
+        """
+        title = tidy_song_title(re.sub(r'\.(?:mp3|m4a|flac|ogg|opus|wav|webm|aac)$', '',
+                                       (query or '').strip(), flags=re.IGNORECASE))
+        track, artist = self._lyrics_search_context(title, artist)
+        # The known artist opened the title ("Duman - Song - Album"): what is left starts with the song.
+        named_first = bool(artist) and track != self._clean_lyrics_query(title)
+        track = re.sub(r'\s*[\[(][^\])]*[\])]', '', track).strip() or track
+        feat = re.compile(r'\s+(?:ft\.?|feat\.?|featuring)\s+.*$', re.IGNORECASE)
+        parts = [part.strip() for part in re.split(r'\s+[-–—|]\s+', track) if part.strip()]
+        if len(parts) >= 2:
+            parts = [feat.sub('', part).strip() or part for part in parts]
+            if named_first or (len(parts) == 2 and LYRICS_VERSION_ONLY.fullmatch(parts[1])):
+                track = parts[0]                # "Duman - Song - Album", "Song - Cover"
+            elif artist and self._lyrics_artist_matches(artist, parts[-1]) \
+                    and not self._lyrics_artist_matches(artist, parts[0]):
+                track = parts[0]                # "Song — Artist" (Spotify)
+            elif len(parts) >= 3 and not LYRICS_VERSION_WORDS.search(parts[-1]) and not (
+                    artist and self._lyrics_artist_matches(artist, parts[0])):
+                artist, track = parts[-2], parts[-1]   # "Channel - Artist - Song"
+            else:
+                artist, track = parts[0], parts[1]     # "Artist - Song"
+        track = feat.sub('', track).strip(' -–—|') or track
+        names = []
+        for name in self._dedupe_artist_names(artist or ''):
+            name = re.sub(r'\s*-\s*topic$', '', name, flags=re.IGNORECASE)
+            name = re.sub(r'(?<=[a-z0-9])vevo$', '', name, flags=re.IGNORECASE).strip()
+            name = re.sub(r'\s*[-–—]?\s*official(?:\s+(?:channel|music|artist))?$', '', name,
+                          flags=re.IGNORECASE).strip()
+            if name:
+                names.append(name)
+        return track, ', '.join(self._dedupe_artist_names(names)[:3]) or None
+
     async def _fetch_synced_lyrics_for_song(self, song: Song,
-                                            query: Optional[str] = None) -> Optional[dict]:
-        """Try each unique artist in order, never one comma-joined mega-query."""
+                                            query: Optional[str] = None,
+                                            fresh: bool = False) -> Optional[dict]:
+        """Try each unique artist in order, never one comma-joined mega-query.
+
+        fresh=True is for someone asking right now (/lyricsnow, the 🎤 button):
+        it searches again even if the background prefetch just missed."""
         search_query = query or song.title
         if query is None and str(song.url).startswith('spotify:search:'):
             search_query = re.split(
@@ -5104,7 +5430,7 @@ class MusicCog(commands.Cog):
         artists = self._lyrics_artist_candidates_for_song(song) or [None]
         duration = parse_duration_to_seconds(song.duration)
         for artist in artists:
-            result = await self._fetch_synced_lyrics(candidate, artist, duration)
+            result = await self._fetch_synced_lyrics(candidate, artist, duration, fresh=fresh)
             if result:
                 return result
         return None
@@ -5127,7 +5453,7 @@ class MusicCog(commands.Cog):
                             duration_seconds: Optional[int] = None) -> Optional[dict]:
         """Fetch lyrics from lrclib using free public search API."""
         for text, track, rung_artist, loose in self._lyrics_search_rungs(query, artist):
-            data = await self._lrclib_search(text)
+            data = await self._lrclib_search(text) or []
             item = self._pick_lyrics_item(data, track, rung_artist, duration_seconds, loose, False)
             if not item:
                 continue
@@ -5141,6 +5467,8 @@ class MusicCog(commands.Cog):
                 'artist': self._format_artist_display(item.get('artistName') or 'Unknown'),
                 'lyrics': lyrics,
             }
+            if item.get('id'):
+                result['lrclib_id'] = item['id']
             if loose:
                 result['loose'] = True
             return result
@@ -5197,9 +5525,19 @@ class MusicCog(commands.Cog):
         self._lyrics_file_cache[cache_path] = (mtime, data)
         return data
 
+    def _cached_synced_lyrics(self, query: str, artist: Optional[str] = None) -> Optional[dict]:
+        """Synced lyrics already saved for this song (by /lyricsnow, the 🎤
+        button, a prefetch), without asking lrclib anything."""
+        track_query, artist = self._lyrics_search_context(query, artist)
+        try:
+            data = self._read_cached_lyrics(self._get_lyrics_cache_path(track_query, artist))
+        except Exception:
+            return None
+        return data if isinstance(data, dict) and data.get('lines') else None
+
     def _clean_lyrics_query_hard(self, query: str) -> str:
         """Last-resort title cleanup: drop every bracketed tag and feat. credit."""
-        text = re.sub(r'\s*[\[(][^\])]*[\])]', '', query or '')
+        text = re.sub(r'\s*[\[(][^\])]*[\])]', '', tidy_song_title(query))
         text = re.sub(r'\s+(?:ft\.?|feat\.?|featuring)\s+.*$', '', text, flags=re.IGNORECASE)
         text = re.sub(r'\s*[-|]\s*(?:official|lyrics?|video|audio|live|hd|4k|topic)\b.*$', '',
                       text, flags=re.IGNORECASE)
@@ -5225,6 +5563,12 @@ class MusicCog(commands.Cog):
         if len(parts) == 2 and parts[0].strip() and parts[1].strip():
             left, right = parts[0].strip(), parts[1].strip()
             rungs.append((f'{left} {right}', right, left, False))
+            # "Song - Artist", the other way round: counts only if lrclib's artist is that half.
+            rungs.append((f'{right} {left}', left, right, False))
+            # "Channel - Artist - Song" (an uploader's name in front)
+            inner = [part.strip() for part in re.split(r'\s+[-–—|]\s+', right, maxsplit=1)]
+            if len(inner) == 2 and all(inner) and not LYRICS_VERSION_WORDS.search(inner[1]):
+                rungs.append((f'{inner[0]} - {inner[1]}', inner[1], inner[0], False))
             rungs.append((right, right, None, True))
         else:
             rungs.append((hard or track, hard or track, None, True))
@@ -5236,18 +5580,45 @@ class MusicCog(commands.Cog):
                 out.append(rung)
         return out
 
-    async def _lrclib_search(self, text: str) -> list:
-        url = f"https://lrclib.net/api/search?q={quote(text)}"
+    async def _lrclib_get(self, lrclib_id: int) -> Optional[dict]:
+        """One lrclib entry by its id; None when it is gone or lrclib is unreachable."""
+        url = f"https://lrclib.net/api/get/{int(lrclib_id)}"
         timeout = aiohttp.ClientTimeout(total=12)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(url, headers={'User-Agent': 'MusicBot/1.0'}) as resp:
                     if resp.status != 200:
-                        return []
+                        return None
                     data = await resp.json()
         except Exception:
-            return []
-        return data if isinstance(data, list) else []
+            return None
+        return data if isinstance(data, dict) and data.get('id') else None
+
+    async def _lrclib_search(self, text: str) -> Optional[list]:
+        """lrclib search results; None when lrclib could not be reached.
+
+        lrclib answers 503 now and then, so it is asked twice. When it stays
+        down the time is noted (_lrclib_failed_at), so a lookup does not go on
+        to spend a Musixmatch request on a song lrclib may well have.
+        """
+        url = f"https://lrclib.net/api/search?q={quote(text)}"
+        timeout = aiohttp.ClientTimeout(total=12)
+        problem = None
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(0.8)
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(url, headers={'User-Agent': 'MusicBot/1.0'}) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            return data if isinstance(data, list) else []
+                        problem = f'HTTP {resp.status}'
+            except Exception as error:
+                problem = repr(error)
+        self._lrclib_failed_at = time.time()
+        logger.warning("lrclib did not answer a search for %r (%s)", text, problem)
+        return None
 
     def _pick_lyrics_item(self, data: list, track: str, artist: Optional[str],
                           duration_seconds: Optional[int], loose: bool,
@@ -5279,7 +5650,8 @@ class MusicCog(commands.Cog):
         return None
 
     async def _fetch_synced_lyrics(self, query: str, artist: Optional[str] = None,
-                                   duration_seconds: Optional[int] = None) -> Optional[dict]:
+                                   duration_seconds: Optional[int] = None,
+                                   fresh: bool = False) -> Optional[dict]:
         track_query, artist = self._lyrics_search_context(query, artist)
         cache_path = self._get_lyrics_cache_path(track_query, artist)
         if os.path.exists(cache_path):
@@ -5293,12 +5665,16 @@ class MusicCog(commands.Cog):
             except Exception as e:
                 logger.error(f"Error reading lyrics cache for {query}: {e}")
         misses = self.__dict__.setdefault('_lyrics_misses', {})
-        if time.time() - misses.get(cache_path, 0) < 1800:
+        if not fresh and time.time() - misses.get(cache_path, 0) < 1800:
             return None
 
         result = None
+        unreachable = False
         for text, track, rung_artist, loose in self._lyrics_search_rungs(query, artist):
             data = await self._lrclib_search(text)
+            if data is None:
+                unreachable = True
+                data = []
             item = self._pick_lyrics_item(data, track, rung_artist, duration_seconds, loose, True)
             if not item:
                 continue
@@ -5310,13 +5686,17 @@ class MusicCog(commands.Cog):
                 'artist': self._format_artist_display(item.get('artistName') or 'Unknown'),
                 'lines': parsed_lines,
             }
+            if item.get('id'):
+                result['lrclib_id'] = item['id']
             if loose:
                 result['loose'] = True
             break
 
         if result:
-            save_json(cache_path, result, logger)
-        else:
+            await asyncio.to_thread(save_json, cache_path, result, logger)   # its fsync stalled room audio
+            misses.pop(cache_path, None)
+        elif not unreachable:
+            # Only a real "lrclib has nothing" counts; a timeout is not a miss
             misses[cache_path] = time.time()
         return result
 
@@ -6067,6 +6447,8 @@ class MusicCog(commands.Cog):
     async def autoplay(self, interaction: discord.Interaction):
         player = self.get_player(interaction.guild)
         player.autoplay = not player.autoplay
+        if not player.autoplay:
+            player.radio = None
         self.save_player_settings(player)
 
         if not player.autoplay:
@@ -6087,8 +6469,37 @@ class MusicCog(commands.Cog):
             player.last_message_channel = interaction.channel
             await player.play_next()
 
-    def _settings_embed(self, player: MusicPlayer, notices: Optional[list[str]] = None,
-                        watch_settings: Optional[dict] = None):
+    @app_commands.command(name="radio", description="A mood radio: endless songs from the library that fit a mood")
+    @app_commands.describe(mood="The mood to play forever, or Off")
+    @app_commands.choices(mood=[
+        *(app_commands.Choice(name=f"{s['emoji']} {s['label']}", value=sid) for sid, s in stations.STATIONS.items()),
+        app_commands.Choice(name="Off", value="off"),
+    ])
+    async def radio(self, interaction: discord.Interaction, mood: str):
+        player = self.get_player(interaction.guild)
+        if mood == 'off':
+            was = player.radio
+            self.set_radio(player, None)
+            await interaction.response.send_message(
+                f"📻 {stations.label(was)} radio is **off**." if was else "📻 No radio was on.")
+            return
+        count = next((s['songs'] for s in stations.catalog() if s['id'] == mood), 0)
+        if not count:
+            await interaction.response.send_message("❌ That station has no songs yet.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        if not await self.ensure_voice(interaction):
+            return
+        player.last_message_channel = interaction.channel
+        self.set_radio(player, mood)
+        await interaction.followup.send(
+            f"📻 **{stations.label(mood)} radio** is on: {count} songs that fit the mood, picked one by one "
+            f"when the queue runs out, no repeats until it has played them all. `/radio Off` stops it.")
+        vc = interaction.guild.voice_client
+        if vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused() and not player.queue:
+            await player.play_next()
+
+    def _settings_embed(self, player: MusicPlayer, notices: Optional[list[str]] = None):
         """Complete status card shared by /settings and tests."""
         loop_mode = "Song" if player.loop else ("Queue" if player.loop_queue else "Off")
         filter_labels = {
@@ -6145,14 +6556,6 @@ class MusicCog(commands.Cog):
                   "\nAdmin controls: `/247start` and `/247stop`",
             inline=True,
         )
-        if watch_settings:
-            embed.add_field(
-                name="🎬 WatchTogether • this channel",
-                value=(f"Quality: **{watch_settings['quality']}p**\n"
-                       f"Ad blocking: **{'On' if watch_settings['adblock'] else 'Off'}**\n"
-                       f"SponsorBlock: **{'On' if watch_settings['sponsorblock'] else 'Off'}**"),
-                inline=False,
-            )
         embed.set_footer(text="Run /settings again with any options you want to change.")
         return embed
 
@@ -6170,9 +6573,6 @@ class MusicCog(commands.Cog):
         karaoke="Remove vocals and show live lyrics for every song",
         sleep_timer_minutes="Stop and leave after this many minutes; 0 cancels",
         idle_disconnect_minutes="Leave when idle after this many minutes; 0 means never",
-        watch_quality="WatchTogether download quality for this channel",
-        watch_adblock="Block ads in this channel's shared browser",
-        watch_sponsorblock="Remove sponsored segments from WatchTogether videos",
     )
     @app_commands.choices(
         loop_mode=[
@@ -6187,12 +6587,6 @@ class MusicCog(commands.Cog):
             app_commands.Choice(name="8D", value="8d"),
             app_commands.Choice(name="Karaoke (filter only)", value="karaoke"),
             app_commands.Choice(name="Off", value="off"),
-        ],
-        watch_quality=[
-            app_commands.Choice(name="360p", value=360),
-            app_commands.Choice(name="480p", value=480),
-            app_commands.Choice(name="720p", value=720),
-            app_commands.Choice(name="1080p", value=1080),
         ],
     )
     async def settings(
@@ -6212,9 +6606,6 @@ class MusicCog(commands.Cog):
         karaoke: Optional[bool] = None,
         sleep_timer_minutes: Optional[app_commands.Range[int, 0, 480]] = None,
         idle_disconnect_minutes: Optional[app_commands.Range[int, 0, 60]] = None,
-        watch_quality: Optional[int] = None,
-        watch_adblock: Optional[bool] = None,
-        watch_sponsorblock: Optional[bool] = None,
     ):
         await interaction.response.defer(ephemeral=True)
         player = self.get_player(interaction.guild)
@@ -6222,9 +6613,6 @@ class MusicCog(commands.Cog):
         notices = []
         durable_changed = False
         rebuild_audio = False
-        import watchtogether
-        watch_room_id = 'w' + str(interaction.channel.id)
-        watch_cfg = watchtogether.get_settings(watch_room_id)
 
         if volume is not None:
             player.volume = volume / 100
@@ -6241,6 +6629,8 @@ class MusicCog(commands.Cog):
 
         if autoplay is not None:
             player.autoplay = autoplay
+            if not autoplay:
+                player.radio = None
             if autoplay:
                 player.schedule_autoplay_prefetch()
             else:
@@ -6345,16 +6735,6 @@ class MusicCog(commands.Cog):
                 )
                 notices.append(f"Sleep timer set to {sleep_timer_minutes} min")
 
-        if any(value is not None for value in
-               (watch_quality, watch_adblock, watch_sponsorblock)):
-            watch_cfg = watchtogether.update_settings(
-                watch_room_id,
-                quality=watch_quality,
-                adblock=watch_adblock,
-                sponsorblock=watch_sponsorblock,
-            )
-            notices.append("WatchTogether settings updated for this channel")
-
         if durable_changed:
             self.save_player_settings(player)
 
@@ -6366,7 +6746,7 @@ class MusicCog(commands.Cog):
                                "Audio changes apply from the next song")
 
         await interaction.followup.send(
-            embed=self._settings_embed(player, notices, watch_cfg), ephemeral=True
+            embed=self._settings_embed(player, notices), ephemeral=True
         )
 
         if karaoke is True and vc and (vc.is_playing() or vc.is_paused()) and player.current:
@@ -6399,6 +6779,16 @@ class MusicCog(commands.Cog):
         await interaction.response.send_message(
             embed=embed, view=HistoryReplayView(self, interaction.guild.id, songs)
         )
+
+    @app_commands.command(name="longhistory", description="Show everything played lately (up to 250 songs)")
+    async def longhistory(self, interaction: discord.Interaction):
+        player = self.get_player(interaction.guild)
+        songs = list(player.long_history)
+        if not songs:
+            await interaction.response.send_message("❌ Nothing has been played yet!", ephemeral=True)
+            return
+        view = LongHistoryView(self, interaction.guild.id, songs)
+        await interaction.response.send_message(embed=view.embed(), view=view)
 
     @app_commands.command(name="search", description="Search YouTube and pick from the top 5 results")
     @app_commands.describe(query="What to search for")
@@ -6483,9 +6873,18 @@ class MusicCog(commands.Cog):
     def _owner_key(user_id) -> str:
         return str(user_id) if user_id else 'shared'
 
+    #: Playlists in every room and server: stored once under this pseudo-guild ("shared" bucket)
+    #: and resolved with owner 'global'. A room's own playlist of the same name wins.
+    GLOBAL_GUILD = '*'
+
+    @classmethod
+    def _guild_for(cls, guild_id, owner_key) -> str:
+        """Where a playlist of this owner lives: the room, or the global pseudo-guild."""
+        return cls.GLOBAL_GUILD if owner_key == 'global' else str(guild_id)
+
     @staticmethod
     def _bucket_for(guild_data: dict, owner_key: str, create: bool = False) -> dict:
-        if owner_key == 'shared':
+        if owner_key in ('shared', 'global'):        # 'global': guild_data is the global pseudo-guild
             return guild_data.setdefault('shared', {})
         users = guild_data.setdefault('users', {})
         if create:
@@ -6493,9 +6892,11 @@ class MusicCog(commands.Cog):
         return users.get(owner_key, {})
 
     def get_user_playlists(self, guild_id, user_id) -> dict:
-        """Merged view for one user: guild-shared playlists + their own (own wins)."""
-        guild_data = self._read_playlists().get(str(guild_id), {})
-        merged = dict(guild_data.get('shared', {}))
+        """Merged view for one user: global, then guild-shared playlists, then their own (own wins)."""
+        data = self._read_playlists()
+        guild_data = data.get(str(guild_id), {})
+        merged = dict(data.get(self.GLOBAL_GUILD, {}).get('shared', {}))
+        merged.update(guild_data.get('shared', {}))
         if user_id:
             merged.update(guild_data.get('users', {}).get(str(user_id), {}))
         return merged
@@ -6507,11 +6908,13 @@ class MusicCog(commands.Cog):
             return str(user_id)
         if name in guild_data.get('shared', {}):
             return 'shared'
+        if name in data.get(self.GLOBAL_GUILD, {}).get('shared', {}):
+            return 'global'
         return None
 
     def playlist_cover_url(self, guild_id, owner_key: str, name: str, entries: list) -> Optional[str]:
         """Custom cover if uploaded, else the first track thumbnail we can find."""
-        meta = self._read_playlist_meta().get(str(guild_id), {})
+        meta = self._read_playlist_meta().get(self._guild_for(guild_id, owner_key), {})
         cover = self._bucket_for(meta, owner_key).get(name) if owner_key else None
         if cover:
             return cover
@@ -6614,15 +7017,19 @@ class MusicCog(commands.Cog):
 
     @playlist.command(name="list", description="Show your saved playlists in this server")
     async def playlist_list(self, interaction: discord.Interaction):
-        guild_data = self._read_playlists().get(str(interaction.guild.id), {})
+        data = self._read_playlists()
+        guild_data = data.get(str(interaction.guild.id), {})
         own = guild_data.get('users', {}).get(str(interaction.user.id), {})
         shared = {n: s for n, s in guild_data.get('shared', {}).items() if n not in own}
-        if not own and not shared:
+        everywhere = {n: s for n, s in data.get(self.GLOBAL_GUILD, {}).get('shared', {}).items()
+                      if n not in own and n not in shared}
+        if not own and not shared and not everywhere:
             await interaction.response.send_message("📭 No saved playlists yet - build a queue and use `/playlist save`!", ephemeral=True)
             return
 
         lines = [f"• **{name}** ({len(songs)} songs)" for name, songs in sorted(own.items())]
         lines += [f"• **{name}** ({len(songs)} songs) · shared" for name, songs in sorted(shared.items())]
+        lines += [f"• **{name}** ({len(songs)} songs) · everywhere" for name, songs in sorted(everywhere.items())]
         embed = discord.Embed(
             title="💾 Saved Playlists",
             description="\n".join(lines[:25]),
@@ -6640,7 +7047,11 @@ class MusicCog(commands.Cog):
             await interaction.response.send_message(f"❌ No playlist named **{name}**.", ephemeral=True)
             return
 
-        del self._bucket_for(data[str(interaction.guild.id)], owner)[name]
+        if name.rstrip().endswith(" FLAC") or owner == 'global':
+            # The AI-planned FLAC playlists stay (their songs are kept split in high quality for them).
+            await interaction.response.send_message(f"🔒 **{name}** is protected and can't be deleted.", ephemeral=True)
+            return
+        del self._bucket_for(data[self._guild_for(interaction.guild.id, owner)], owner)[name]
         self._write_playlists(data)
         await interaction.response.send_message(f"🗑️ Deleted playlist **{name}**.")
 
@@ -7272,7 +7683,8 @@ class MusicCog(commands.Cog):
                 serialized = json.dumps(state, ensure_ascii=False, sort_keys=True)
                 if serialized == self._last_saved_state:
                     continue
-                save_json(self.STATE_FILE, state, logger)
+                # In a thread: its fsync on the busy hard disk stalled room audio.
+                await asyncio.to_thread(save_json, self.STATE_FILE, state, logger)
                 self._last_saved_state = serialized
             except asyncio.CancelledError:
                 return
@@ -7776,7 +8188,7 @@ class MusicCog(commands.Cog):
 
         await interaction.response.defer()
 
-        lyrics_data = await self._fetch_synced_lyrics_for_song(player.current)
+        lyrics_data = await self._fetch_synced_lyrics_for_song(player.current, fresh=True)
 
         if not lyrics_data:
             await interaction.followup.send(f"❌ Synced lyrics not found for: **{search_query}**")
@@ -7825,47 +8237,6 @@ class MusicCog(commands.Cog):
             f"*This link is unique to you and authorizes access to control the music player in this server.*",
             ephemeral=True
         )
-
-    @app_commands.command(name="watch", description="Start a Watch Together room for this channel (synced videos + chat)")
-    async def watch_cmd(self, interaction: discord.Interaction):
-        if not getattr(config, 'WATCHTOGETHER_ENABLED', True):
-            await interaction.response.send_message("🎬 Watch Together is disabled in the bot configuration.", ephemeral=True)
-            return
-        import watchtogether
-        url = watchtogether.get_room_link(interaction.channel.id, f"#{interaction.channel.name}", 'watch')
-        embed = discord.Embed(
-            title="🎬 Watch Together",
-            description=(
-                f"**[Click here to join the room]({url})**\n\n"
-                "▶️ Play/pause/seek is synced for everyone\n"
-                "➕ Add anything yt-dlp understands: YouTube, Shorts, Reels, TikTok, Twitter…\n"
-                "💬 Built-in chat\n\n"
-                "*Everyone in this channel can use the same link.*"
-            ),
-            color=0x7c6cf0,
-        )
-        await interaction.response.send_message(embed=embed)
-
-    @app_commands.command(name="reels", description="ReelsTogether: swipe through short videos in sync with friends")
-    async def reels_cmd(self, interaction: discord.Interaction):
-        if not getattr(config, 'WATCHTOGETHER_ENABLED', True):
-            await interaction.response.send_message("📱 ReelsTogether is disabled in the bot configuration.", ephemeral=True)
-            return
-        import watchtogether
-        url = watchtogether.get_room_link(interaction.channel.id, f"#{interaction.channel.name}", 'reels')
-        embed = discord.Embed(
-            title="📱 ReelsTogether",
-            description=(
-                f"**[Click here to start swiping]({url})**\n\n"
-                "⬆️ Swipe up and everyone moves to the next reel\n"
-                "⬇️ Swipe down to return to a recent reel\n"
-                "❤️ Double-tap to like — the feed learns what you're into\n"
-                "➕ Paste your own Reels / Shorts / TikToks into the feed\n\n"
-                "*Works best on your phone. Everyone in this channel shares the feed.*"
-            ),
-            color=0xe0559a,
-        )
-        await interaction.response.send_message(embed=embed)
 
     @app_commands.command(name="loop", description="Toggle loop mode")
     @app_commands.describe(mode="Loop mode: song, queue, or off")
@@ -8466,7 +8837,7 @@ async def main():
         if getattr(config, 'HUDDLE_ENABLED', True) and config.HUDDLE_BASE_URL:
             try:
                 import huddle_voice
-                huddle_voice_manager = huddle_voice.HuddleVoiceManager(cog, Song)
+                huddle_voice_manager = huddle_voice.HuddleVoiceManager(cog, Song, download_of)
                 await huddle_voice_manager.start()
             except Exception as e:
                 logger.error(f"Huddle WebRTC voice failed to start: {e}")

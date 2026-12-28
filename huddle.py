@@ -10,12 +10,14 @@ Nothing here runs unless HUDDLE_BASE_URL and HUDDLE_BOT_TOKEN are configured,
 so a bot with no Huddle beside it behaves exactly as before.
 """
 
+import asyncio
 import logging
 import json
 import os
 import hashlib
+import re
 import time
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime
 
 import aiohttp
@@ -49,10 +51,37 @@ _DEFAULT_SETTINGS = {
     'audio_filter': None,
     'crossfade_seconds': 0,
     'karaoke_mode': False,
+    'radio': None,           # a mood radio station (stations.py id) the room plays forever, or None
 }
 
 
+_json_cache = {}   # path -> (checked at, mtime, value)
+
+
 def _read_json(path, fallback):
+    """A JSON file's content, read again only when it changed (checked every 2 s).
+
+    Room settings are read on every state poll and every 2 s by a live DJ booth,
+    on the event loop that feeds the room's audio; a slow disk stalled it.
+    Callers must not change what they get back (copy first).
+    """
+    now = time.monotonic()
+    cached = _json_cache.get(path)
+    if cached and now - cached[0] < 2:
+        return cached[2] if isinstance(cached[2], type(fallback)) else fallback
+    try:
+        mtime = os.stat(path).st_mtime_ns
+    except OSError:
+        mtime = None
+    if cached and cached[1] == mtime and mtime is not None:
+        _json_cache[path] = (now, mtime, cached[2])
+        return cached[2] if isinstance(cached[2], type(fallback)) else fallback
+    value = _read_json_file(path, fallback)
+    _json_cache[path] = (now, mtime, value)
+    return value
+
+
+def _read_json_file(path, fallback):
     try:
         with open(path, 'r', encoding='utf-8') as handle:
             value = json.load(handle)
@@ -66,6 +95,7 @@ def _write_json(path, value):
     with open(temporary, 'w', encoding='utf-8') as handle:
         json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
     os.replace(temporary, path)
+    _json_cache.pop(path, None)
 
 
 def settings_for(channel_or_guild_id):
@@ -78,7 +108,7 @@ def settings_for(channel_or_guild_id):
 def update_settings(channel_or_guild_id, **patch):
     guild_id = (channel_or_guild_id if is_huddle_id(channel_or_guild_id)
                 else PREFIX + str(channel_or_guild_id))
-    all_settings = _read_json(_SETTINGS_FILE, {})
+    all_settings = dict(_read_json(_SETTINGS_FILE, {}))      # a copy: the read is cached
     settings = {**_DEFAULT_SETTINGS, **(all_settings.get(guild_id) or {})}
     settings.update(patch)
     all_settings[guild_id] = settings
@@ -88,6 +118,26 @@ def update_settings(channel_or_guild_id, **patch):
 
 def enabled():
     return bool(config.HUDDLE_BASE_URL and config.HUDDLE_BOT_TOKEN)
+
+
+#: Hoffle's audioUrl for a song we play from our own download. huddle_voice swaps
+#: it for the file, so no YouTube stream is needed.
+LIBRARY_AUDIO = 'library:'
+#: The YouTube id in a library filename: "Title - [id].mp3", or the older "ytdl_id.mp3".
+LIBRARY_VIDEO_ID = re.compile(r'\[([0-9A-Za-z_-]{11})\]\.\w+$|^ytdl_([0-9A-Za-z_-]{11})\.')
+
+
+def library_video_id(path):
+    match = LIBRARY_VIDEO_ID.search(os.path.basename(path or ''))
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def as_hub_knows_it(track):
+    """A room's track without our local file in it, to send back to Hoffle."""
+    known = dict(track)
+    if 'hubAudioUrl' in known:
+        known['audioUrl'] = known.pop('hubAudioUrl')
+    return known
 
 
 def is_huddle_id(guild_id):
@@ -190,6 +240,16 @@ def _song_json(track, requester=None):
     }
 
 
+def _radio_stations():
+    import stations
+    return stations.catalog()
+
+
+def _stems_available():
+    import stems              # late: stems imports config, which is fine, but keep huddle light
+    return stems.enabled()
+
+
 def _format_duration(seconds):
     if not seconds:
         return None
@@ -245,10 +305,13 @@ async def room_state(guild_id):
         'automix': settings['automix'],
         'automix_blend_seconds': settings['automix_blend'],
         'karaoke': settings['karaoke_mode'],
+        'radio': settings.get('radio'),
+        'radio_stations': _radio_stations(),
         'idle_disconnect_minutes': 0,
         'sleep_timer_ends_at': 0,
         'is_247': False,
         'current': current,
+        'stems_available': _stems_available(),
         'queue': [_song_json(item) for item in (player.get('queue') or [])[:100]],
         'queue_length': len(player.get('queue') or []),
         'history': [],
@@ -291,6 +354,7 @@ def _playlist_track(entry):
     artist = ''
     if ' — ' in title:
         title, artist = title.split(' — ', 1)
+    artist = entry.get('artist') or artist
     return {
         'query': query or title,
         'title': title,
@@ -301,11 +365,12 @@ def _playlist_track(entry):
 
 
 async def play_many(guild_id, entries, playlist_name, cover=None, start_now=False,
-                    mixes=None):
+                    mixes=None, next_up=False):
     """Queue a whole playlist at once; the bot resolves each one as it nears.
 
     `mixes` holds each entry's transition into the next when the playlist is
-    mixed (see webui.playlist_mix_specs)."""
+    mixed (see webui.playlist_mix_specs).  `next_up` puts them ahead of what is
+    already queued, in order."""
     tracks = [_playlist_track(entry) for entry in entries]
     for track, spec in zip(tracks, mixes or []):
         track['mix'] = spec
@@ -313,11 +378,52 @@ async def play_many(guild_id, entries, playlist_name, cover=None, start_now=Fals
         'channelId': channel_id_from(guild_id),
         'tracks': tracks,
         'startNow': bool(start_now),
+        'next': bool(next_up),
         'playlist': {'name': playlist_name, 'cover': cover},
         'requestedBy': f'Playlist: {playlist_name}',
     })
     _cache['at'] = 0.0
     return await room_state(guild_id)
+
+
+async def _room_player(guild_id):
+    channel_id = channel_id_from(guild_id)
+    for server in await fetch_servers(force=True):
+        for room in server.get('voiceChannels') or []:
+            if room.get('id') == channel_id:
+                return room.get('player') or {}
+    raise KeyError(guild_id)
+
+
+async def radio_next(guild_id, player=None, now=False):
+    """Queue the next song of the room's mood radio (settings 'radio'): the next of its shuffled lap through the
+    station (stations.radio_next), skipping what the room heard lately (its queue, the stats log) or disliked.
+    `now` plays it at once in place of the queue, like a playlist's ▶. Returns its title, or None when the radio
+    is off or has no songs."""
+    import stations
+    station = settings_for(guild_id).get('radio')
+    if station not in stations.STATIONS:
+        return None
+    if player is None:
+        player = await _room_player(guild_id)
+    tracks = [player.get('track')] + list(player.get('queue') or [])
+    recent = [t.get(k) for t in reversed([t for t in tracks if t]) for k in ('pageUrl', 'query', 'title')]
+    recent += [p.get('url') for p in await asyncio.to_thread(played, guild_id, 250)]
+    never = [e.get('url') for entries in _read_json(_DISLIKES_FILE, {}).values() for e in entries or ()
+             if str(e.get('guild_id')) == guild_id]
+    pick = await asyncio.to_thread(stations.radio_next, guild_id, station, recent, never)
+    if not pick:
+        return None
+    vid, title = pick
+    url = f'https://www.youtube.com/watch?v={vid}'
+    if now:
+        await play_many(guild_id, [{'title': stations.clean_title(title) or url, 'url': url, 'source_type': 'youtube',
+                                    'thumbnail': f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg'}],
+                        f'📻 {stations.label(station)} radio', start_now=True)
+    else:
+        await play(guild_id, url, requested_by=f'📻 {stations.label(station)} radio')
+    logger.info('Radio %s for %s: %s', station, guild_id, title)
+    return title
 
 
 async def resolve(channel_id, track_id):
@@ -339,6 +445,23 @@ _SIMPLE_ACTIONS = {
 }
 
 
+def queue_action(name, body, length):
+    """The hub player action for the web player's reorder / top / skipto buttons (0-based on both sides)."""
+    def position(key):
+        try:
+            value = int(body.get(key, -1))
+        except (TypeError, ValueError):
+            value = -1
+        if not 0 <= value < length:
+            raise ValueError('That queue position no longer exists.')
+        return value
+    if name == 'reorder':
+        return {'name': 'move', 'from': position('from'), 'to': position('to')}
+    if name == 'top':
+        return {'name': 'move', 'from': position('index'), 'to': 0}
+    return {'name': 'skipto', 'index': position('index')}
+
+
 async def action(guild_id, body):
     """Translates a dashboard action into a hub player action."""
     name = body.get('action')
@@ -349,11 +472,26 @@ async def action(guild_id, body):
         state = await room_state(guild_id)
         state['feedback'] = {**result, 'kind': name}
         return state
+    if name == 'longhistory':
+        return {'plays': played(guild_id, int(body.get('limit') or 250))}
     if name in ('stats', 'wrapped'):
         state = await room_state(guild_id)
         state['report'] = stats(guild_id, wrapped=name == 'wrapped')
         return state
     settings = settings_for(guild_id)
+    if name == 'radio':
+        import stations
+        raw = str(body.get('station') or 'off').strip()
+        station = None if raw.lower() in ('off', 'none', 'stop') else stations.station_id(raw)
+        if station is None and raw.lower() not in ('off', 'none', 'stop'):
+            raise ValueError('Unknown radio station. Try: ' + ', '.join(stations.STATIONS))
+        update_settings(guild_id, radio=station)
+        player = await _room_player(guild_id) if station else {}
+        if station and body.get('now'):
+            await radio_next(guild_id, player, now=True)    # the web player's ▶: the station, right now
+        elif station and not player.get('queue'):
+            await radio_next(guild_id, player)      # its first song now (or next, after the one playing)
+        return await room_state(guild_id)
     if name in ('autoplay', 'artist_diversity', 'vibe_match', 'automix', 'karaoke'):
         key = 'karaoke_mode' if name == 'karaoke' else name
         enabled = body.get('enabled')
@@ -396,6 +534,11 @@ async def action(guild_id, body):
                    'mode': {'song': 'track', 'track': 'track', 'queue': 'queue'}.get(mode, 'off')}
     elif name == 'remove':
         payload = {'name': 'remove', 'index': int(body.get('index') or 0)}
+    elif name in ('reorder', 'top', 'skipto'):
+        # The hub clamps positions instead of refusing them, so a stale click (the queue moved on since the page drew
+        # it) would move or play the wrong song: check against the queue as it is now, like the Discord player does.
+        length = len((await _room_player(guild_id)).get('queue') or [])
+        payload = queue_action(name, body, length)
     elif name == 'previous':
         # Huddle keeps no history yet; restarting the track is the closest thing.
         payload = {'name': 'seek', 'positionMs': 0}
@@ -432,7 +575,7 @@ async def feedback(guild_id, user_id, kind):
         raise ValueError('Nothing is playing.')
 
     path = _feedback_file(kind)
-    data = _read_json(path, {})
+    data = _read_json_file(path, {})          # edited in place below: never the cached copy
     stable_user_id = int.from_bytes(
         hashlib.sha256(str(user_id).encode('utf-8')).digest()[:8], 'big'
     ) & 0x7FFFFFFFFFFFFFFF
@@ -493,6 +636,35 @@ def record_play(channel_id, track):
             handle.write(json.dumps(entry, ensure_ascii=False) + '\n')
     except OSError as error:
         logger.debug('Could not log Huddle play: %s', error)
+
+
+def played(guild_id, limit=250):
+    """The room's last `limit` plays from the stats log, newest first.
+
+    Unlike the hub's own history this survives restarts and includes Smart
+    Autoplay picks, so /longhistory can find a song from earlier in the day."""
+    limit = max(1, min(250, limit))
+    recent = deque(maxlen=limit)
+    try:
+        with open(_STATS_FILE, 'r', encoding='utf-8') as handle:
+            for line in handle:
+                if guild_id not in line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if str(entry.get('guild_id')) == guild_id:
+                    recent.append(entry)
+    except FileNotFoundError:
+        pass
+    return [{
+        'title': item.get('title') or 'Unknown',
+        'url': item.get('url'),
+        'seconds': item.get('seconds') or None,
+        'ts': int(item.get('ts') or 0),
+        'requestedBy': item.get('user_name'),
+    } for item in reversed(recent)]
 
 
 def stats(guild_id, wrapped=False):

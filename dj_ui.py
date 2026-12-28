@@ -38,12 +38,13 @@ body:not([data-mode=simple]) .simple-only{display:none!important}
 .modes button.on{background:var(--panel2);color:var(--text);box-shadow:0 0 0 1px var(--edge2) inset}
 .onair{display:flex;align-items:center;gap:6px;font-weight:800;font-size:11px;letter-spacing:.12em;color:var(--dim)}
 .onair i{width:8px;height:8px;border-radius:50%;background:var(--dim)}
-.onair.live{color:var(--red)}.onair.live i{background:var(--red);box-shadow:0 0 10px var(--red);animation:blink 1.4s infinite}
+.onair.live{color:var(--red)}.onair.live i{background:var(--red);box-shadow:0 0 10px var(--red);animation:blink 1.4s infinite;will-change:opacity}
 .pill{padding:7px 12px;border-radius:999px;border:1px solid var(--edge2);font-weight:700;font-size:11px;letter-spacing:.08em}
 .pill.auto.on{background:var(--orange);border-color:var(--orange);color:#1a0d00;box-shadow:0 0 16px #ff8a1c66}
 .pill.stemsw.on{background:#ff4fa3;border-color:#ff4fa3;color:#2a0016;box-shadow:0 0 16px #ff4fa366}
 .pill.stemsw:disabled{opacity:.35;cursor:not-allowed}
 .pill.real.on{background:linear-gradient(90deg,#ff3d5a,#ff8a1c);border-color:#ff5a3d;color:#fff;box-shadow:0 0 16px #ff3d5a77}
+.pill.autoplay.on{background:#2fe07a;border-color:#2fe07a;color:#05230f;box-shadow:0 0 16px #2fe07a55}
 .pill.end:hover{border-color:var(--red);color:var(--red)}
 @keyframes blink{50%{opacity:.35}}
 
@@ -168,8 +169,11 @@ input[type=range]::-moz-range-thumb{background:linear-gradient(90deg,#8d939c,#e9
 body.realmode .smoothonly{display:none!important}
 body:not(.realmode) .realonly{display:none!important}
 .vibeseg button.on[data-v=chill]{background:#1f6bff;color:#fff}.vibeseg button.on[data-v=club]{background:#ff8a1c;color:#1a0d00}
+.aiseg button.on[data-v="1"]{background:linear-gradient(90deg,#7c5cff,#ff4fd8);color:#fff;box-shadow:0 0 14px #7c5cff66}
 .vibeseg button.on[data-v=hype]{background:linear-gradient(90deg,#ff3d5a,#ff4fa3);color:#fff;box-shadow:0 0 14px #ff3d5a66}
 .stems{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.stems.x6{grid-template-columns:repeat(3,minmax(0,1fr))}
+.stem.gone{display:none}
 .stem{position:relative;overflow:hidden;border-radius:8px;padding:9px 4px 11px;font-weight:800;font-size:10px;letter-spacing:.1em;background:#0d0f12;border:1px solid #000;box-shadow:0 1px 0 #ffffff10 inset;color:var(--dim)}
 .stem i{position:absolute;left:0;bottom:0;height:3px;width:calc(var(--g,1)*100%);background:var(--pc);transition:width .2s}
 .stem.lit{color:#fff;box-shadow:0 0 0 1px var(--pc) inset,0 0 12px color-mix(in srgb,var(--pc) 35%,transparent)}
@@ -242,6 +246,41 @@ body:not(.realmode) .realonly{display:none!important}
 .card .go button.primary{background:linear-gradient(#ffa24a,#ff7a00);color:#1a0d00;border-color:#000}
 .card .go button.primary small{color:#4a2400}
 .card input{width:100%;margin-bottom:10px}
+/* ---------- mix editor ---------- */
+.mxcard{width:min(1100px,100%);max-height:calc(100vh - 32px);overflow:auto;background:linear-gradient(#1b1e23,#121418);border:1px solid #000;border-radius:18px;padding:16px;box-shadow:0 0 0 1px #ffffff12 inset,0 30px 80px #000;display:grid;gap:10px}
+.mxhead{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+.mxtitle{font-weight:800;font-size:15px;line-height:1.3}.mxtitle i{font-style:normal;color:var(--muted);font-weight:600}
+.mxtitle .a{color:var(--mxout)}.mxtitle .b{color:var(--mxin)}
+.mxcard{--mxout:#ffb020;--mxin:#33d6ff}
+.mxbar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;color:var(--muted);font-size:12px}
+.mxbar select{padding:5px 8px}
+.mxpos{display:inline-flex;align-items:center;gap:6px}.mxpos b{color:var(--text);min-width:38px;text-align:center;font-variant-numeric:tabular-nums}
+.mxlanes{display:flex;flex-wrap:wrap;gap:6px}
+.mxlanes button{padding:6px 10px;border-radius:999px;border:1px solid var(--edge2);font-weight:700;font-size:11px;letter-spacing:.06em;color:var(--muted)}
+.mxlanes button.on{background:var(--panel2);color:var(--text);box-shadow:0 0 0 1px var(--cyan) inset}
+.mxlanes button.has::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--orange);margin-left:6px;vertical-align:middle}
+.mxlanes button:disabled{opacity:.35;cursor:not-allowed}
+#mxCanvas{width:100%;height:min(400px,52vh);background:var(--screen);border:1px solid #000;border-radius:10px;touch-action:none;cursor:crosshair;display:block}
+.mxhint{color:var(--dim);font-size:11px}
+.mxfoot{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.mxfoot .btn{padding:10px 14px}
+.pill.mixed.on{border-color:var(--orange);color:var(--orange)}
+/* ---------- settings drawer ---------- */
+.pill.gear{display:flex;align-items:center;gap:6px}
+.drawer-bg{position:fixed;inset:0;z-index:45;background:#000a}
+.drawer{position:fixed;top:0;right:0;bottom:0;z-index:46;width:min(420px,100%);overflow-y:auto;background:linear-gradient(#1b1e23,#121418);border-left:1px solid #000;box-shadow:-30px 0 80px #000c;padding:0 18px 24px}
+.drawer .dhead{position:sticky;top:0;display:flex;align-items:center;justify-content:space-between;padding:16px 0 12px;background:#1b1e23;z-index:1}
+.drawer .dhead b{font-size:16px;letter-spacing:.04em}
+.drawer .x{width:34px;height:34px;border-radius:50%;border:1px solid var(--edge2);font-size:14px}
+.drawer h4{margin:18px 0 6px;font-size:10px;letter-spacing:.18em;color:var(--dim);font-weight:800;text-transform:uppercase}
+.opt{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;border-top:1px solid #ffffff0d}
+.opt>div:first-child{min-width:0}
+.opt b{display:block;font-size:13px}
+.opt small{display:block;color:var(--muted);font-size:12px;margin-top:3px;line-height:1.4}
+.opt small em{font-style:normal;color:var(--text)}
+.opt .seg{flex:none}.opt .seg button{padding:7px 10px;font-size:10px}
+.opt .tag{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:999px;border:1px solid var(--edge2);font-size:9px;letter-spacing:.1em;color:var(--muted);vertical-align:1px}
+.opt .pill{flex:none;min-width:64px;text-align:center}
 .toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%) translateY(20px);opacity:0;transition:.25s;background:#1d2025;border:1px solid var(--edge2);padding:10px 14px;border-radius:10px;z-index:60;max-width:calc(100% - 32px);box-shadow:0 10px 30px #000a}
 .toast.show{opacity:1;transform:translateX(-50%)}
 
@@ -272,9 +311,10 @@ body:not(.realmode) .realonly{display:none!important}
     <button data-mode="simple">SIMPLE</button><button data-mode="medium">MEDIUM</button><button data-mode="advanced">ADVANCED</button>
   </div>
   <div class="onair" id="onair"><i></i>OFF AIR</div>
-  <button class="pill stemsw" id="stemsTop" title="Split songs into drums, bass, vocals and melody for stem controls and stem mixes">STEMS</button>
   <button class="pill auto" id="autoTop" title="Auto DJ mixes the queue for you, in order">AUTO DJ</button>
   <button class="pill real" id="realTop" title="Real DJ performs a set: picks songs from the queue, plays their best part, mashups, loop rolls and drops">REAL DJ</button>
+  <select id="stationTop" title="Mood: the DJ picks songs from the whole library for this mood, and mixes in its style" aria-label="Mood"><option value="">Any mood</option></select>
+  <button class="pill gear" id="setTop" aria-haspopup="dialog" aria-controls="settings" title="Booth settings: stems, autoplay, how the DJ mixes">⚙ SETTINGS</button>
   <button class="pill end" id="endBtn">END SET</button>
 </header>
 
@@ -298,6 +338,35 @@ body:not(.realmode) .realonly{display:none!important}
   <section class="panel browser" id="browser"></section>
 </main>
 
+<div class="drawer-bg hide" id="setBg"></div>
+<aside class="drawer hide" id="settings" role="dialog" aria-modal="true" aria-labelledby="setTitle">
+  <div class="dhead"><b id="setTitle">Booth settings</b><button class="x" id="setClose" aria-label="Close settings">✕</button></div>
+  <h4>The set</h4>
+  <div class="opt"><div><b>Stems</b><small>Split songs into drums, bass, vocals and melody, for stem controls and stem mixes.</small></div>
+    <button class="pill stemsw" id="stemsTop" aria-label="Stems">OFF</button></div>
+  <div class="opt"><div><b>Autoplay</b><small>When the queue runs out, the set carries on with songs from the library.</small></div>
+    <button class="pill autoplay" id="autoplayTop" aria-label="Autoplay">OFF</button></div>
+  <div class="opt"><div><b>Loop crate</b><small>Listen to the riffs and grooves Real DJ borrows from other songs, and turn down the bad ones.</small></div>
+    <a class="pill" id="loopsTop" href="#" style="text-decoration:none;color:inherit">OPEN</a></div>
+  <h4>How the DJ mixes</h4>
+  <div class="opt"><div><b>Mixes</b><small>New: a song that opens on a line everyone knows is played from that line, in a one-bar gap. Classic: the booth mixes as it did before.</small></div>
+    <div class="seg" id="topSeg"><button data-v="0">CLASSIC</button><button data-v="1">NEW</button></div></div>
+  <div class="opt"><div><b>Follow the lyrics<span class="tag">REAL DJ</span></b><small>Waits for a sung line to end before cutting a song or bringing the next one in, and loops whole words. Only for songs whose words are timed. <span id="wordsNote"></span></small></div>
+    <div class="seg" id="lyricsSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
+  <div class="opt"><div><b>AI analysis<span class="tag">REAL DJ · BETA</span></b><small>Songs that sound alike follow each other, and exits, entries, loops and effects go where an AI that listened to each song says they fit.</small></div>
+    <div class="seg" id="aiSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
+  <div class="opt"><div><b>Song moves<span class="tag">REAL DJ</span></b><small>Listens to each song beforehand and picks a few moments of its own in it: half-time drums, a breath before the chorus, a voice left alone. Off: the quick effects at the end of a phrase, as before. <span id="movesNote"></span></small></div>
+    <div class="seg" id="movesSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
+  <div class="opt"><div><b>Songs at once<span class="tag">REAL DJ</span></b><small>3: a third song's vocal sings over the playing beat for a phrase, then that song plays next.</small></div>
+    <div class="seg" id="threeSeg"><button data-v="2">2</button><button data-v="3">3</button></div></div>
+  <h4>Decks</h4>
+  <div class="opt"><div><b>Vinyl stop &amp; start</b><small>Pausing slows the record to a stop, pitch dropping with it, and playing brings it back up to speed, like a turntable. Off: decks stop and start instantly.</small></div>
+    <div class="seg" id="spinSeg"><button data-v="0">OFF</button><button data-v="1">ON</button></div></div>
+  <h4>Mixer</h4>
+  <div class="opt"><div><b>Crossfader curve</b><small>Smooth fades both songs across the whole throw. Cut switches at the edges, for scratching.</small></div>
+    <div class="seg" id="xfCurve"><button data-v="smooth">SMOOTH</button><button data-v="sharp">CUT</button></div></div>
+</aside>
+
 <div class="overlay hide" id="start"><div class="card">
   <h1>HUDDLE <b>DJ</b></h1>
   <p id="startRoom">Two live decks, a mixer, beat FX and a sampler. Everyone in the voice room hears the mix.</p>
@@ -313,6 +382,19 @@ body:not(.realmode) .realonly{display:none!important}
   <div class="go"><button class="primary" id="pwBtn">Unlock</button></div>
 </div></div>
 <div class="overlay hide" id="picker"><div class="card"><h1>Pick a <b>room</b></h1><div class="list" id="pickList"></div></div></div>
+<div class="overlay hide" id="mixed"><div class="mxcard">
+  <div class="mxhead"><div><div class="label">MIX EDITOR</div><div class="mxtitle" id="mxTitle"></div></div><button class="btn" id="mxClose">CLOSE</button></div>
+  <div class="mxbar">
+    <label>Length <select id="mxBeats"><option value="4">1 bar</option><option value="8">2 bars</option><option value="16">4 bars</option><option value="32">8 bars</option><option value="64">16 bars</option><option value="128">32 bars</option></select></label>
+    <label>Start from <select id="mxPreset"><option value="">a shape…</option><option value="blend">Blend, bass swap halfway</option><option value="fade">Even crossfade</option><option value="top">Cut, new song from the top</option><option value="filter">Filter the old song out</option><option value="vocal">Old vocal over the new beat (stems)</option></select></label>
+    <span class="mxpos">Old song from <button class="btn small" data-mv="out" data-d="-1" title="A bar earlier">◀</button><b id="mxOutAt"></b><button class="btn small" data-mv="out" data-d="1" title="A bar later">▶</button></span>
+    <span class="mxpos">New song from <button class="btn small" data-mv="in" data-d="-1" title="A bar earlier">◀</button><b id="mxInAt"></b><button class="btn small" data-mv="in" data-d="1" title="A bar later">▶</button><button class="btn small" id="mxTop" title="Start the new song at its very beginning">FROM THE TOP</button></span>
+  </div>
+  <div class="mxlanes" id="mxLanes"></div>
+  <canvas id="mxCanvas"></canvas>
+  <div class="mxhint">Top: the old song. Bottom: the new song. Drag a point, click a row to add one, double-click a point to remove it. Nothing is on air until you press MIX NOW.</div>
+  <div class="mxfoot"><button class="btn" id="mxPreview">▶ PREVIEW</button><span class="spacer"></span><button class="btn" id="mxDelete">FORGET SAVED</button><button class="btn" id="mxNow">MIX NOW</button><button class="btn orange" id="mxSave">SAVE FOR THIS PAIR</button></div>
+</div></div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -325,6 +407,7 @@ const apiUrl=base+'api/guilds/'+encodeURIComponent(guildId)+'/dj';
 let token=new URLSearchParams(location.hash.slice(1)).get('token')||'';
 try{ if(token) sessionStorage.setItem('dj_token:'+guildId,token); else token=sessionStorage.getItem('dj_token:'+guildId)||''; }catch(_){}
 if(location.hash) history.replaceState(null,'',location.pathname+location.search);
+$('#loopsTop').href=base+'dj/loops/?guild_id='+encodeURIComponent(guildId)+(token?'#token='+encodeURIComponent(token):'');
 
 const DECKS=['A','B'];
 const HOT=['#ff3b6b','#ff8a1c','#ffd21c','#35d05f','#1cc8ff','#3b6bff','#b04bff','#ff4bd8'];
@@ -383,7 +466,10 @@ function knob(p){
   <svg viewBox="0 0 44 44"><path class="kt"/><path class="ka"/><circle class="kb" cx="22" cy="22" r="14"/><line class="kp" x1="22" y1="22" x2="22" y2="11"/></svg>
   <label>${p.label}</label><output></output></div>`;
 }
-const STEMS=[['drums','DRUMS','#ffb020'],['bass','BASS','#1f6bff'],['vocals','VOCALS','#ff4fa3'],['other','MELODY','#2fe07a']];
+const STEMS=[['drums','DRUMS','#ffb020'],['bass','BASS','#1f6bff'],['vocals','VOCALS','#ff4fa3'],['guitar','GUITAR','#ff5a36'],['piano','PIANO','#b47bff'],['other','MELODY','#2fe07a']];
+// Guitar and piano only exist for songs split with them (upgraded on Oracle); otherwise they're part of MELODY.
+const EXTRA_STEMS=['guitar','piano'];
+const stemShown=(d,n)=>!EXTRA_STEMS.includes(n)||!!d?.stems?.extra;
 function deckHTML(k){
   const loops=[1/4,1/2,1,2,4,8,16,32];
   return `
@@ -401,6 +487,7 @@ function deckHTML(k){
     <button class="btn small adv" data-flag="quantize">QUANTIZE</button>
     <button class="btn small adv" data-flag="reverse">REV</button>
     <button class="btn small adv" data-flag="vinyl">VINYL</button>
+    <button class="btn small med" data-flag="keylock" title="Key lock: tempo changes keep the song's key">KEY LOCK</button>
   </div>
   <div class="jogwrap"><div class="jog" style="--c:${DECKCOL[k]}"><div class="ring"></div><div class="plate"></div><div class="hub"><img alt=""><b>${k}</b></div></div></div>
   <div class="tempo">
@@ -459,8 +546,7 @@ function mixerHTML(){
     <button class="mixbtn" id="mixBtn">MIX ▶</button>
   </div>
   <div class="hold simple-only" id="holdFx"></div>
-  <div class="xf"><b>A</b><input type="range" class="hfader" id="xfader" min="-1" max="1" step="0.005" value="0" aria-label="Crossfader"><b>B</b></div>
-  <div class="row between adv"><span class="label">X-FADER CURVE</span><div class="seg" id="xfCurve"><button data-v="smooth">SMOOTH</button><button data-v="sharp">CUT</button></div></div>`;
+  <div class="xf"><b>A</b><input type="range" class="hfader" id="xfader" min="-1" max="1" step="0.005" value="0" aria-label="Crossfader"><b>B</b></div>`;
 }
 function build(){
   for(const k of DECKS)$('.deck-'+k).innerHTML=deckHTML(k);
@@ -469,11 +555,12 @@ function build(){
     <button class="pill" id="pauseSet" title="Pause the whole set (both decks and the mix in progress); resume carries on exactly there">⏸ PAUSE SET</button>
     <div class="seg modeseg" id="autoMode" title="Auto DJ: plays the queue in order, smooth mixes. Real DJ: performs a set — picks songs, plays their best part, mashups and drops."><button data-v="auto">AUTO DJ</button><button data-v="real">REAL DJ</button></div>
     <div class="seg modeseg vibeseg realonly" id="vibeSeg" title="How much Real DJ plays the decks: loops, effects, sampler, drops"><button data-v="chill">CHILL</button><button data-v="club">CLUB</button><button data-v="hype">HYPE</button></div>
-    <div class="seg modeseg realonly" id="threeSeg" title="3 songs: Real DJ also lays a third song's vocal over the playing beat for a phrase, then plays that song next"><button data-v="2">2 SONGS</button><button data-v="3">3 SONGS</button></div>
+    <button class="pill" data-open-settings title="Stems, autoplay, mix style, follow the lyrics, AI">⚙ More settings</button>
     <div class="realinfo" id="realInfo"></div>
     <div class="smoothonly"><div class="label">Transition</div><div class="chips" id="styleChips"></div></div>
     <div class="row between med smoothonly"><span class="label">Length</span><select id="autoBeats" style="padding:4px 6px"><option value="">Style default</option><option value="4">1 bar</option><option value="8">2 bars</option><option value="16">4 bars</option><option value="32">8 bars</option><option value="64">16 bars</option></select></div>
-    <div class="next" id="nextUp">…</div>`;
+    <div class="next" id="nextUp">…</div>
+    <button class="pill mixed" id="mixEdBtn" title="Draw the mix between the two songs on the decks yourself: where it starts, how long it takes, and a curve for every control. Saved for this pair of songs.">✎ MIX EDITOR</button>`;
   $('#sampler').innerHTML=`<div class="row between"><div class="label">SAMPLER</div>${knob({param:'sampler',label:'VOL',min:0,max:1,def:0.7,kind:'uni',cls:'adv'})}</div><div class="sgrid" id="sgrid"></div>`;
   $('#browser').innerHTML=`<div class="tabs"><button data-tab="queue" class="on">QUEUE</button><button data-tab="search">SEARCH</button><button data-tab="history">HISTORY</button></div>
     <div data-panel="queue"><div class="list" id="queueList"></div></div>
@@ -529,6 +616,8 @@ function wireKnob(el){
 function deckOf(el){return el.closest('[data-deck]')?.dataset.deck}
 function wire(){
   $$('.knob').forEach(k=>{wireKnob(k);setKnob(k,+k.dataset.def)});
+  $('#mixEdBtn').onclick=mxOpen;
+  if(!MX.wired){MX.wired=true;mxWire()}
   $$('.modes button').forEach(b=>b.onclick=()=>setMode(b.dataset.mode));
   for(const k of DECKS){
     const el=$('.deck-'+k);
@@ -540,7 +629,7 @@ function wire(){
       if(op==='spinback')return api({op:'brake',deck:k,spinback:true});
       if(op==='load_next')return api({op:'load_next',deck:k});
       if(b.dataset.stem){const g=S?.decks?.[k]?.stems?.gain||{};const n=b.dataset.stem;
-        if(e.shiftKey){for(const [m] of STEMS)api({op:'set',deck:k,param:'stem_'+m,value:m===n?1:0});return}
+        if(e.shiftKey){const d=S?.decks?.[k];for(const [m] of STEMS)if(stemShown(d,m))api({op:'set',deck:k,param:'stem_'+m,value:m===n?1:0});return}
         return api({op:'set',deck:k,param:'stem_'+n,value:(g[n]??1)>0.5?0:1})}
       if(op)return api({op,deck:k});
       if(b.dataset.flag)return api({op:'flag',deck:k,name:b.dataset.flag});
@@ -580,10 +669,23 @@ function wire(){
     api({op:'auto',mode,on:true}).then(r=>r&&toast(msg))};
   const VIBE_MSG={chill:'Chill: long smooth blends, few tricks.',club:'Club: loops, effects and drops most phrases.',hype:'Hype: tricks all the time, drops, sampler.'};
   $$('#vibeSeg button').forEach(b=>b.onclick=()=>api({op:'auto',vibe:b.dataset.v}).then(r=>r&&toast(VIBE_MSG[b.dataset.v])));
+  $$('#spinSeg button').forEach(b=>b.onclick=()=>api({op:'auto',spin:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'Vinyl stop & start: pause and play slow down and speed up like a record.':'Instant stop & start.')));
+  $$('#lyricsSeg button').forEach(b=>b.onclick=()=>api({op:'auto',lyrics:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'Following the lyrics: Real DJ cuts and loops at the end of a sung line.':'Not following the lyrics: mixes land on the phrase, wherever the singer is.')));
+  {let back=null;
+   const open=()=>{back=document.activeElement;$('#settings').classList.remove('hide');$('#setBg').classList.remove('hide');$('#setTop').setAttribute('aria-expanded','true');$('#setClose').focus()};
+   const shut=()=>{if($('#settings').classList.contains('hide'))return;$('#settings').classList.add('hide');$('#setBg').classList.add('hide');$('#setTop').setAttribute('aria-expanded','false');if(back&&back.focus)back.focus()};
+   $('#setTop').onclick=open;$$('[data-open-settings]').forEach(b=>b.onclick=open);
+   $('#setClose').onclick=shut;$('#setBg').onclick=shut;
+   addEventListener('keydown',e=>{if(e.key==='Escape')shut()})}
+  $$('#topSeg button').forEach(b=>b.onclick=()=>api({op:'auto',top:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'New mixes: songs with an opening line are played from the top.':'Classic mixes: the booth mixes as it did before.')));
+  $$('#aiSeg button').forEach(b=>b.onclick=()=>api({op:'auto',ai:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'AI (beta): songs that sound alike, and exits, entries and effects an AI picked for each song.':'AI off: the DJ as before.')));
+  $$('#movesSeg button').forEach(b=>b.onclick=()=>api({op:'auto',moves:b.dataset.v==='1'}).then(r=>r&&toast(b.dataset.v==='1'?'Song moves: Real DJ prepares a few moments for each song.':'Song moves off: the quick effects as before.')));
   $('#pauseSet').onclick=()=>api({op:S&&S.paused?'resume':'pause'});
   $$('#threeSeg button').forEach(b=>b.onclick=()=>api({op:'auto',three:b.dataset.v==='3'}).then(r=>r&&toast(b.dataset.v==='3'?'3 songs: a third song sings over the beat for a phrase, then plays next.':'2 songs: back to back.')));
   $('#autoTop').onclick=modeBtn('auto','Auto DJ: the queue in order, smooth mixes.');
   $('#realTop').onclick=modeBtn('real','Real DJ: picking songs and playing their best parts.');
+  $('#stationTop').onchange=e=>api({op:'auto',station:e.target.value||null});
+  $('#autoplayTop').onclick=()=>{const on=!(S&&S.auto&&S.auto.autoplay);api({op:'auto',autoplay:on}).then(r=>r&&toast(on?'Autoplay: when the queue runs out, songs from the library keep it going.':'Autoplay off: the set ends with the queue.'))};
   $$('#autoMode button').forEach(b=>b.onclick=()=>api({op:'auto',mode:b.dataset.v}).then(r=>r&&toast(b.dataset.v==='real'?'Real DJ: picking songs and playing the best parts.':'Auto DJ: the queue in order.')));
   $('#autoBeats').onchange=()=>api({op:'auto',beats:$('#autoBeats').value?+$('#autoBeats').value:null});
   $('#endBtn').onclick=()=>{if(confirm('End the DJ set? The room goes back to its normal queue.'))api({op:'stop'})};
@@ -716,7 +818,7 @@ function renderDeck(k){
   const play=$('[data-op=play]',el);play.classList.toggle('on',d.playing);play.classList.toggle('ready',d.loaded&&!d.playing);
   $('[data-op=cue]',el).classList.toggle('on',d.loaded&&!d.playing&&Math.abs(d.pos-d.cue)<0.05);
   on('[data-op=sync]',d.sync);on('[data-op=master]',isMaster);
-  for(const f of ['slip','quantize','reverse','vinyl'])on(`[data-flag=${f}]`,d[f]);
+  for(const f of ['slip','quantize','reverse','vinyl','keylock'])on(`[data-flag=${f}]`,d[f]);
   const lp=d.loop;on('[data-op=reloop]',lp&&lp.on);on('[data-op=loop_in]',lp&&lp.in!=null&&!lp.out);on('[data-op=loop_out]',lp&&lp.on);
   $$('[data-range] button',el).forEach(b=>b.classList.toggle('on',+b.dataset.v===d.range));
   const pitch=$('[data-pitch]',el);
@@ -737,8 +839,11 @@ function renderDeck(k){
   box.classList.toggle('hide',!S.stems?.on);
   box.classList.toggle('wait',d.loaded&&st.status==='separating');
   box.classList.toggle('off',!d.loaded||(st.status!=='ready'&&st.status!=='separating'));
-  $$('.stem',box).forEach(b=>{const kar=d.karaoke&&b.dataset.stem==='vocals';const g=kar?0:(sg[b.dataset.stem]??1);b.style.setProperty('--g',g);b.classList.toggle('lit',st.status==='ready'&&g>0.5);
-    b.firstChild.textContent=kar?'🎤 KARAOKE':(STEMS.find(x=>x[0]===b.dataset.stem)||[])[1];b.title=kar?'Karaoke mode is on for this room: vocals stay out':''});
+  box.classList.toggle('x6',!!st.extra);
+  $$('.stem',box).forEach(b=>{const n=b.dataset.stem,kar=d.karaoke&&n==='vocals';const g=kar?0:(sg[n]??1);b.style.setProperty('--g',g);b.classList.toggle('lit',st.status==='ready'&&g>0.5);
+    b.classList.toggle('gone',!stemShown(d,n));
+    b.firstChild.textContent=kar?'🎤 KARAOKE':(n==='other'&&st.extra?'OTHER':(STEMS.find(x=>x[0]===n)||[])[1]);
+    b.title=kar?'Karaoke mode is on for this room: vocals stay out':(n==='other'&&st.extra?'Everything but drums, bass, vocals, guitar and piano':'')});
   const status=$('[data-r=status]',el);
   status.textContent=d.error?('⚠ '+d.error):(d.loading?'Decoding and analysing…':
     (d.loaded&&st.status==='separating'?'Splitting stems… (plays normally meanwhile)':(d.loaded&&st.status==='failed'?'Stems unavailable for this song.':'')));
@@ -758,6 +863,7 @@ function renderMixer(){
   const m=S.mixer,fx=S.fx;
   const sw=$('#stemsTop'),stm=S.stems||{};
   sw.classList.toggle('on',!!stm.on);sw.disabled=!stm.available;
+  {const t=!stm.available?'N/A':stm.on?'ON':'OFF';if(sw.textContent!==t)sw.textContent=t}
   sw.title=stm.available?(stm.on?'Stems on: click to turn off for this room':'Stems off: click to split songs into drums, bass, vocals and melody'):'Stem separation is not installed on this bot';
   $('#onair').className='onair'+(S.live?' live':'');$('#onair').lastChild.textContent=S.live?'ON AIR':'STARTING…';
   if(!held('xfader'))$('#xfader').value=m.xfader;
@@ -780,8 +886,8 @@ function renderMixer(){
   const btn=$('#mixBtn');
   btn.disabled=!(other&&S.decks[other].loaded)||!!tr;
   btn.textContent=tr?(tr.started?'MIXING…':'ARMED'):(other?`MIX ${playing[0]} ▶ ${other}`:'MIX ▶');
-  $('#trText').innerHTML=tr?`<b>${esc(tr.label)}</b> ${tr.from} → ${tr.to} · ${tr.started?Math.round(tr.progress*100)+'%':'starts in '+Math.max(0,Math.ceil(tr.starts_in_beats??0))+' beats'}`:
-    (S.auto.on?(S.auto.mode==='real'?'<b>Real DJ</b> is on. It plays each song\'s best part and mixes into the next one\'s big moment.':'<b>Auto DJ</b> is on. It mixes the next song in on a phrase.'):'Load a song on each deck, then hit <b>MIX</b> or ride the crossfader.');
+  setHTML($('#trText'),tr?`<b>${esc(tr.label)}</b> ${tr.from} → ${tr.to} · ${tr.started?Math.round(tr.progress*100)+'%':'starts in '+Math.max(0,Math.ceil(tr.starts_in_beats??0))+' beats'}`:
+    (S.auto.on?(S.auto.mode==='real'?'<b>Real DJ</b> is on. It plays each song\'s best part and mixes into the next one\'s big moment.':'<b>Auto DJ</b> is on. It mixes the next song in on a phrase.'):'Load a song on each deck, then hit <b>MIX</b> or ride the crossfader.'));
   $('#trBar').style.width=tr&&tr.started?(tr.progress*100)+'%':'0';
   $('#trRight').textContent=tr?'':'';
   // Simple mode: hold-to-use FX pads on the master.
@@ -803,6 +909,15 @@ function renderAuto(){
   $$('#autoMode button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.mode||'auto')));
   $$('#vibeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.vibe||'club')));
   $$('#threeSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.three?'3':'2')));
+  $$('#aiSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.ai?'1':'0')));
+  $$('#movesSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.moves===false?'0':'1')));
+  {const parts=[];const mv=(a.real&&a.real.moves)||{};for(const k of DECKS)if(mv[k])parts.push(`Deck ${k}: `+(mv[k].map(t=>`${t.name} ${Math.floor(t.at/60)}:${String(Math.floor(t.at%60)).padStart(2,'0')}`).join(', ')||'none fit'));
+   const h=parts.join(' · ');const n=$('#movesNote');if(n.textContent!==h)n.textContent=h}
+  $$('#topSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.top?'1':'0')));
+  $$('#lyricsSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.lyrics===false?'0':'1')));
+  $$('#spinSeg button').forEach(b=>b.classList.toggle('on',b.dataset.v===(a.spin===false?'0':'1')));
+  {const parts=[];for(const k of DECKS){const d=S.decks&&S.decks[k];if(d&&d.loaded&&d.words!=null)parts.push(`Deck ${k}: <em>${d.words?'timed':'not timed yet'}</em>`)}
+   const h=parts.join(' · ');const n=$('#wordsNote');if(n._h!==h){n._h=h;n.innerHTML=h}}
   {const pb=$('#pauseSet');const t=S.paused?'▶ RESUME SET':'⏸ PAUSE SET';if(pb.textContent!==t)pb.textContent=t;pb.classList.toggle('on',!!S.paused)}
 
   const ri=$('#realInfo');
@@ -812,6 +927,11 @@ function renderAuto(){
     if(ri._h!==html){ri._h=html;ri.innerHTML=html}}
   else if(ri._h!==''){ri._h='';ri.innerHTML=''}
   $('#autoSwitch').classList.toggle('on',a.on);$('#autoTop').classList.toggle('on',a.on&&!real);$('#realTop').classList.toggle('on',a.on&&real);
+  $('#autoplayTop').classList.toggle('on',!!a.autoplay);
+  {const b=$('#autoplayTop'),t=a.autoplay?'ON':'OFF';if(b.textContent!==t)b.textContent=t}
+  const st=$('#stationTop');
+  if(a.stations&&st.options.length<2){a.stations.forEach(x=>{const o=document.createElement('option');o.value=x.id;o.textContent=`${x.emoji} ${x.label}`;st.appendChild(o)})}
+  if(document.activeElement!==st)st.value=a.station||'';
   const chips=$('#styleChips');
   if(CAT&&!chips.children.length){chips.innerHTML=CAT.styles.map(s=>`<button data-style="${s.id}">${esc(s.label)}</button>`).join('');
     $$('button',chips).forEach(b=>b.onclick=()=>api({op:'auto',style:b.dataset.style}))}
@@ -822,7 +942,8 @@ function renderAuto(){
   let html=tr?`Mixing into <b>${esc(S.decks[tr.to].title||'deck '+tr.to)}</b>`:
     real?(S.crate.length?`${S.crate.length} songs in the crate. Real DJ picks from all of them.`:'The crate is empty. Queue a playlist and Real DJ picks from it.'):
     (next?`Up next: <b>${esc(next.title||next.query)}</b>`:'The queue is empty. Add songs with <b>/play</b> or the search tab'+(S.kind==='discord'&&a.on?', or Smart Autoplay picks one.':'.'));
-  $('#nextUp').innerHTML=html;
+  setHTML($('#nextUp'),html);
+  {const mb=$('#mixEdBtn'),saved=!!(S.mix&&S.mix.saved);mb.classList.toggle('on',saved);setText(mb,saved?'✎ MIX EDITOR · SAVED FOR THESE TWO':'✎ MIX EDITOR')}
   const sg=$('#sgrid');
   if(CAT&&!sg.children.length){sg.innerHTML=CAT.samples.map((n,i)=>`<button class="pad" data-sample="${n}" style="--pc:${HOT[(i+4)%8]}">${SAMPLE_NAMES[n]||n}</button>`).join('');
     $$('[data-sample]',sg).forEach(b=>b.addEventListener('pointerdown',e=>{e.preventDefault();b.classList.add('lit');setTimeout(()=>b.classList.remove('lit'),180);api({op:'sample',name:b.dataset.sample})}))}
@@ -839,6 +960,190 @@ function renderBrowser(){
   $('#browser [data-tab=queue]').textContent='QUEUE'+(q.length?' ('+q.length+')':'');
 }
 
+// ---------------------------------------------------------------- mix editor
+// A mix drawn by hand for the two songs on the decks: where it starts on each song, how long
+// it takes, and a curve for every control. Saved per pair of songs (mixes.py on the bot).
+const MXL=[['vol','VOLUME'],['low','BASS EQ'],['mid','MIDS'],['hi','HIGHS'],['filter','FILTER'],['drums','DRUMS',1],['bass','BASS',1],['vocals','VOCALS',1],['other','MUSIC',1]];
+const MX={open:false,ed:null,lane:'vol',out:'A',inn:'B',drag:null,audio:null,url:null,lead:0,busy:false,raf:0};
+const mxRest=l=>l==='filter'?0:1, mxMin=l=>l==='filter'?-1:0;
+const mxPad=8; // beats shown either side of the mix
+function mxShapes(B){const h=B/2;return{
+  blend:{'out.vol':[[0,1],[h,1],[B,0]],'in.vol':[[0,0],[h,1]],'out.low':[[0,1],[h-1,1],[h,0]],'in.low':[[0,0],[h-1,0],[h,1]]},
+  fade:{'out.vol':[[0,1],[B,0]],'in.vol':[[0,0],[B,1]]},
+  top:{'out.vol':[[0,1],[0.5,0]],'in.vol':[[0,1]]},
+  filter:{'out.vol':[[0,1],[B*0.75,1],[B,0]],'out.filter':[[0,0],[B,0.85]],'in.vol':[[0,0],[h,1]],'out.low':[[0,1],[h-1,1],[h,0]],'in.low':[[0,0],[h-1,0],[h,1]]},
+  vocal:{'out.vol':[[0,1],[B*0.85,1],[B,0]],'in.vol':[[0,1]],'out.drums':[[0,1],[Math.min(4,h),0]],'in.drums':[[0,0],[Math.min(4,h),1]],
+    'out.bass':[[0,1],[Math.min(3,h-1),1],[Math.min(4,h),0]],'in.bass':[[0,0],[Math.min(3,h-1),0],[Math.min(4,h),1]],
+    'out.other':[[0,1],[B*0.25,0]],'in.other':[[0,0],[B*0.25,1]],'out.vocals':[[0,1],[B*0.75,1],[B*0.85,0]],'in.vocals':[[0,0],[B*0.85,0],[B*0.95,1]]}}}
+function mxBs(k){const d=S.decks[k];return d.bpm?60/d.bpm:0.5}
+function mxSnapOut(t){const d=S.decks[MX.out],bar=4*mxBs(MX.out);return d.first_beat+Math.round((t-d.first_beat)/bar)*bar}
+function mxOpen(){
+  if(!S||!S.active||!S.mix){toast('A mix needs a song on both decks. Load the next song first.');return}
+  const m=S.mix,o=S.decks[m.out];
+  if(!o.bpm){toast('The song on deck '+m.out+' has no steady beat to count a mix on.');return}
+  MX.out=m.out;MX.inn=m.in;
+  const n=S.decks[m.in],bar=4*mxBs(m.out);
+  let ed=m.saved?JSON.parse(JSON.stringify(m.saved)):{beats:32,out_at:null,in_at:null,in_start:0,lanes:mxShapes(32).blend};
+  if(ed.out_at==null)ed.out_at=m.plan?m.plan.out_at:livePos(o)+2*bar;
+  ed.out_at=Math.max(mxSnapOut(ed.out_at),mxSnapOut(livePos(o)+bar*0.5));
+  if(m.saved&&m.saved.out_at!=null)ed.out_at=m.saved.out_at;
+  if(ed.in_at==null)ed.in_at=m.plan?m.plan.in_at:n.cue;
+  MX.ed=ed;MX.lane='vol';MX.open=true;
+  $('#mixed').classList.remove('hide');
+  mxSync();mxLoop();
+}
+function mxClose(){MX.open=false;mxStop();$('#mixed').classList.add('hide');cancelAnimationFrame(MX.raf)}
+function mxSync(){
+  const ed=MX.ed,o=S.decks[MX.out],n=S.decks[MX.inn],stems=!!(S.mix&&S.mix.stems);
+  setHTML($('#mxTitle'),`<span class="a">${esc(o.title||'Deck '+MX.out)}</span> <i>into</i> <span class="b">${esc(n.title||'Deck '+MX.inn)}</span>`);
+  $('#mxBeats').value=String(ed.beats);
+  setText($('#mxOutAt'),fmt(ed.out_at));setText($('#mxInAt'),fmt(ed.in_at));
+  setHTML($('#mxLanes'),MXL.map(([id,label,st])=>`<button data-lane="${id}" class="${id===MX.lane?'on':''}${ed.lanes['out.'+id]||ed.lanes['in.'+id]?' has':''}" ${st&&!stems?'disabled title="Both songs need stems for this"':''}>${label}</button>`).join(''));
+  $('#mxDelete').classList.toggle('hide',!(S.mix&&S.mix.saved));
+}
+function mxGeom(){
+  const c=$('#mxCanvas'),r=c.getBoundingClientRect(),dpr=Math.min(2,devicePixelRatio||1);
+  const W=Math.max(10,Math.round(r.width*dpr)),H=Math.max(10,Math.round(r.height*dpr));
+  if(c.width!==W||c.height!==H){c.width=W;c.height=H}
+  const B=MX.ed.beats,gap=10*dpr,rowH=(H-3*gap)/2;
+  return{c,W,H,dpr,B,x:b=>(b+mxPad)/(B+2*mxPad)*W,beat:x=>x/W*(B+2*mxPad)-mxPad,
+    rows:{out:{top:gap,h:rowH},in:{top:2*gap+rowH,h:rowH}}};
+}
+function mxY(row,lane,v){const lo=mxMin(lane);return row.top+row.h-(v-lo)/(1-lo)*row.h}
+function mxV(row,lane,y){const lo=mxMin(lane);return Math.max(lo,Math.min(1,lo+(row.top+row.h-y)/row.h*(1-lo)))}
+function mxPoints(side){return MX.ed.lanes[side+'.'+MX.lane]}
+function mxValue(points,b,rest){
+  if(!points||!points.length)return rest;
+  if(b<=points[0][0])return points[0][1];
+  for(let i=1;i<points.length;i++){const p=points[i-1],q=points[i];if(b<=q[0])return q[0]<=p[0]?q[1]:p[1]+(q[1]-p[1])*(b-p[0])/(q[0]-p[0])}
+  return points[points.length-1][1];
+}
+function mxDraw(){
+  const G=mxGeom(),g=G.c.getContext('2d'),ed=MX.ed,B=G.B;
+  g.clearRect(0,0,G.W,G.H);
+  const sides=[['out',MX.out,'#ffb020'],['in',MX.inn,'#33d6ff']];
+  for(const [side,k,color] of sides){
+    const row=G.rows[side],d=S.decks[k],w=waves[k],bs=mxBs(side==='out'?MX.out:MX.inn),mid=row.top+row.h/2;
+    g.fillStyle='#0b0d11';g.fillRect(0,row.top,G.W,row.h);
+    // the song's time at each beat of the mix (both play at the old song's tempo)
+    const timeAt=b=>side==='out'?ed.out_at+b*bs:ed.in_at+(b-(ed.in_start||0))*bs;
+    if(w){
+      const step=Math.max(1,Math.round(G.W/700));
+      for(const [band,scale,col] of [[w.low,0.95,'#1f6bff'],[w.mid,0.8,'#ff9a2e'],[w.high,0.6,'#f4f6ff']]){
+        for(const lit of [true,false]){
+          g.beginPath();
+          for(let x=0;x<G.W;x+=step){
+            const b=G.beat(x),t=timeAt(b),i=Math.floor(t*w.rate);
+            if(i<0||i>=band.length)continue;
+            const audible=side==='out'?b<B:b>=(ed.in_start||0);
+            if(audible!==lit)continue;
+            const v=band[i]/255*row.h/2*scale;if(v>0.3)g.rect(x,mid-v,step,v*2);
+          }
+          g.globalAlpha=lit?0.5:0.13;g.fillStyle=col;g.fill();
+        }
+      }
+      g.globalAlpha=1;
+    }
+    // bars
+    for(let b=-mxPad;b<=B+mxPad;b+=4){
+      const x=Math.round(G.x(b))+0.5;g.strokeStyle=b%16===0?'#ffffff26':'#ffffff10';g.lineWidth=1;
+      g.beginPath();g.moveTo(x,row.top);g.lineTo(x,row.top+row.h);g.stroke();
+    }
+    // outside the mix
+    g.fillStyle='#000a';g.fillRect(0,row.top,G.x(0),row.h);g.fillRect(G.x(B),row.top,G.W-G.x(B),row.h);
+    // the curve
+    const lane=MX.lane,points=mxPoints(side),rest=mxRest(lane);
+    g.strokeStyle=color;g.lineWidth=2*G.dpr;g.setLineDash(points?[]:[6*G.dpr,6*G.dpr]);g.globalAlpha=points?1:0.45;
+    g.beginPath();g.moveTo(G.x(0),mxY(row,lane,mxValue(points,0,rest)));
+    for(const p of points||[])g.lineTo(G.x(p[0]),mxY(row,lane,p[1]));
+    g.lineTo(G.x(B),mxY(row,lane,mxValue(points,B,rest)));g.stroke();g.setLineDash([]);g.globalAlpha=1;
+    for(const p of points||[]){g.beginPath();g.arc(G.x(p[0]),mxY(row,lane,p[1]),5*G.dpr,0,7);g.fillStyle='#0b0d11';g.fill();g.lineWidth=2*G.dpr;g.strokeStyle=color;g.stroke()}
+    g.fillStyle=color;g.font=`${11*G.dpr}px system-ui,sans-serif`;g.textBaseline='top';
+    g.fillText((side==='out'?'OLD  ':'NEW  ')+(d.title||'').slice(0,60),8*G.dpr,row.top+6*G.dpr);
+  }
+  // where the old song is now, and the preview's playhead
+  const o=S.decks[MX.out],now=(livePos(o)-ed.out_at)/mxBs(MX.out);
+  const line=(b,col)=>{if(b<-mxPad||b>B+mxPad)return;const x=G.x(b);g.strokeStyle=col;g.lineWidth=2*G.dpr;g.beginPath();g.moveTo(x,0);g.lineTo(x,G.H);g.stroke()};
+  if(o.playing)line(now,'#ff3d5a');
+  if(MX.audio&&!MX.audio.paused)line((MX.audio.currentTime-MX.lead)/mxBs(MX.out),'#2fe07a');
+}
+function mxLoop(){if(!MX.open)return;MX.raf=requestAnimationFrame(mxLoop);if(S&&S.active&&S.decks[MX.out].loaded&&S.decks[MX.inn].loaded)mxDraw();else mxClose()}
+function mxHit(e){
+  const G=mxGeom(),r=G.c.getBoundingClientRect(),x=(e.clientX-r.left)*G.W/r.width,y=(e.clientY-r.top)*G.H/r.height;
+  const side=y<G.rows.in.top-5*G.dpr?'out':'in',row=G.rows[side];
+  return{G,x,y,side,row,beat:Math.max(0,Math.min(G.B,Math.round(G.beat(x)*2)/2)),value:Math.round(mxV(row,MX.lane,y)*100)/100};
+}
+function mxNear(h){
+  const points=mxPoints(h.side);if(!points)return -1;
+  let best=-1,dist=14*h.G.dpr;
+  points.forEach((p,i)=>{const d=Math.hypot(h.G.x(p[0])-h.x,mxY(h.row,MX.lane,p[1])-h.y);if(d<dist){dist=d;best=i}});
+  return best;
+}
+function mxWire(){
+  const c=$('#mxCanvas');
+  c.addEventListener('pointerdown',e=>{
+    if(!MX.open)return;e.preventDefault();
+    const h=mxHit(e),key=h.side+'.'+MX.lane;let i=mxNear(h);
+    if(i<0){
+      const rest=mxRest(MX.lane),points=MX.ed.lanes[key]||(MX.ed.lanes[key]=[[0,rest],[h.G.B,rest]]);
+      points.push([h.beat,h.value]);points.sort((a,b)=>a[0]-b[0]);
+      i=points.findIndex(p=>p[0]===h.beat&&p[1]===h.value);
+    }
+    MX.drag={key,point:MX.ed.lanes[key][i]};c.setPointerCapture(e.pointerId);mxSync();
+  });
+  c.addEventListener('pointermove',e=>{
+    if(!MX.drag)return;const h=mxHit(e),points=MX.ed.lanes[MX.drag.key],row=h.G.rows[MX.drag.key.split('.')[0]];
+    MX.drag.point[0]=h.beat;MX.drag.point[1]=Math.round(mxV(row,MX.lane,h.y)*100)/100;
+    points.sort((a,b)=>a[0]-b[0]);
+  });
+  const up=()=>{MX.drag=null};
+  c.addEventListener('pointerup',up);c.addEventListener('pointercancel',up);
+  c.addEventListener('dblclick',e=>{
+    const h=mxHit(e),key=h.side+'.'+MX.lane,i=mxNear(h);if(i<0)return;
+    MX.ed.lanes[key].splice(i,1);if(MX.ed.lanes[key].length<2)delete MX.ed.lanes[key];mxSync();
+  });
+  $('#mxLanes').addEventListener('click',e=>{const b=e.target.closest('[data-lane]');if(b&&!b.disabled){MX.lane=b.dataset.lane;mxSync()}});
+  $('#mxBeats').onchange=e=>{
+    const B=+e.target.value,k=B/MX.ed.beats;
+    for(const points of Object.values(MX.ed.lanes))for(const p of points)p[0]=Math.round(p[0]*k*2)/2;
+    MX.ed.beats=B;MX.ed.in_start=Math.min(MX.ed.in_start||0,B-1);mxSync();
+  };
+  $('#mxPreset').onchange=e=>{
+    const shape=mxShapes(MX.ed.beats)[e.target.value];e.target.value='';if(!shape)return;
+    if(Object.keys(shape).some(k=>MXL.find(l=>l[0]===k.split('.')[1])[2])&&!(S.mix&&S.mix.stems)){toast('Both songs need stems for that one.');return}
+    MX.ed.lanes=JSON.parse(JSON.stringify(shape));mxSync();
+  };
+  $$('#mixed [data-mv]').forEach(b=>b.onclick=()=>{
+    const side=b.dataset.mv,d=+b.dataset.d,ed=MX.ed;
+    if(side==='out'){const o=S.decks[MX.out];ed.out_at=Math.max(o.first_beat,Math.min(o.duration-ed.beats*mxBs(MX.out)-1,ed.out_at+d*4*mxBs(MX.out)))}
+    else{const n=S.decks[MX.inn];ed.in_at=Math.max(0,Math.min(n.duration-10,ed.in_at+d*4*mxBs(MX.inn)))}
+    mxSync();
+  });
+  $('#mxTop').onclick=()=>{MX.ed.in_at=0;mxSync()};
+  $('#mxClose').onclick=mxClose;
+  $('#mxPreview').onclick=mxPreview;
+  const body=()=>({mix:MX.ed,out:MX.out,in:MX.inn});
+  $('#mxSave').onclick=async()=>{if(await api({op:'mix_save',...body()}))mxSync()};
+  $('#mxDelete').onclick=async()=>{if(await api({op:'mix_delete',...body()}))mxSync()};
+  $('#mxNow').onclick=async()=>{if(await api({op:'mix_now',...body()}))mxClose()};
+  addEventListener('keydown',e=>{if(MX.open&&e.key==='Escape')mxClose()});
+}
+function mxStop(){if(MX.audio){MX.audio.pause();MX.audio=null}if(MX.url){URL.revokeObjectURL(MX.url);MX.url=null}const b=$('#mxPreview');if(b)b.textContent='▶ PREVIEW'}
+async function mxPreview(){
+  const b=$('#mxPreview');
+  if(MX.audio){mxStop();return}
+  if(MX.busy)return;MX.busy=true;b.textContent='MAKING IT…';
+  try{
+    const r=await fetch(apiUrl+'/preview',{method:'POST',headers:headers(),credentials:'same-origin',body:JSON.stringify({mix:MX.ed,out:MX.out,in:MX.inn})});
+    if(!r.ok){const d=await r.json().catch(()=>({}));toast(d.error||'The preview could not be made.');b.textContent='▶ PREVIEW';return}
+    MX.lead=parseFloat(r.headers.get('X-Mix-Lead')||'0');
+    MX.url=URL.createObjectURL(await r.blob());
+    if(!MX.open){mxStop();return}
+    MX.audio=new Audio(MX.url);MX.audio.onended=mxStop;
+    await MX.audio.play();b.textContent='■ STOP';
+  }catch(_){toast('The preview could not be played.');mxStop()}finally{MX.busy=false}
+}
+
 // ---------------------------------------------------------------- animation
 function livePos(d){
   if(!d||!d.loaded)return 0;
@@ -850,31 +1155,53 @@ function livePos(d){
 const cv={};
 function resize(){
   for(const id of ['waveA','waveB','ovA','ovB']){
-    const c=$('#'+id);const r=c.getBoundingClientRect();const dpr=Math.min(2,devicePixelRatio||1);
+    const c=$('#'+id);const r=c.getBoundingClientRect();
+    // 1.5x is sharp enough for a moving waveform and has ~45% fewer pixels to fill than 2x.
+    const dpr=Math.min(1.5,devicePixelRatio||1);
     const w=Math.max(10,Math.round(r.width*dpr)),h=Math.max(10,Math.round(r.height*dpr));
     if(c.width!==w||c.height!==h){c.width=w;c.height=h;if(id.startsWith('ov'))ovCache[id.slice(2)]=null}
     cv[id]=c;
   }
+}
+// The scrolling waveform is drawn once into a strip three views wide and only
+// copied each frame; it is redrawn when the playhead nears the strip's edge.
+// (Drawing it column by column every frame kept a laptop's GPU and CPU busy.)
+const WAVE_SPAN=10; // seconds across the view
+const waveCache={};
+function waveStrip(k,w,W,H,t0){
+  let c=waveCache[k];
+  const pxPerSec=W/WAVE_SPAN;
+  if(c&&c.id===w.id&&c.W===W&&c.H===H&&t0>=c.t0&&t0+WAVE_SPAN<=c.t0+3*WAVE_SPAN)return c;
+  const start=t0-WAVE_SPAN;
+  const canvas=c&&c.W===W&&c.H===H?c.canvas:document.createElement('canvas');
+  canvas.width=3*W;canvas.height=H;
+  const g=canvas.getContext('2d');const mid=H/2,n=w.low.length,step=Math.max(1,Math.round(W/600));
+  g.clearRect(0,0,3*W,H);
+  // One path per colour: three fills instead of thousands of separate rectangles.
+  const bands=[[w.low,0.95,'#1f6bff'],[w.mid,0.8,'#ff9a2e'],[w.high,0.6,'#f4f6ff']];
+  for(const [band,scale,color] of bands){
+    g.beginPath();
+    for(let x=0;x<3*W;x+=step){
+      const i=Math.floor((start+x/pxPerSec)*w.rate);if(i<0||i>=n)continue;
+      const v=band[i]/255*mid*scale;if(v>0.3)g.rect(x,mid-v,step,v*2);
+    }
+    g.fillStyle=color;g.fill();
+  }
+  c=waveCache[k]={id:w.id,W,H,t0:start,canvas};
+  return c;
 }
 function drawWave(k,d,pos){
   const c=cv['wave'+k];if(!c)return;const g=c.getContext('2d');const W=c.width,H=c.height;
   g.fillStyle='#040506';g.fillRect(0,0,W,H);
   const w=waves[k];
   if(!d.loaded||!w){g.fillStyle='#1b1f25';g.font=`${Math.round(H/5)}px system-ui`;g.textAlign='center';g.fillText(d.loading?'LOADING…':'NO TRACK',W/2,H/2+H/14);return}
-  const span=10; // seconds across the view
-  const pxPerSec=W/span, t0=pos-span/2, mid=H/2;
+  const span=WAVE_SPAN;
+  const pxPerSec=W/span, t0=pos-span/2;
   // loop region
   const lp=d.loop;
   if(lp&&lp.in!=null&&lp.out!=null){g.fillStyle=lp.on?'#ff8a1c30':'#ff8a1c14';const x1=(lp.in-t0)*pxPerSec,x2=(lp.out-t0)*pxPerSec;g.fillRect(x1,0,x2-x1,H)}
-  const n=w.low.length;
-  const step=Math.max(1,Math.round(W/600));
-  for(let x=0;x<W;x+=step){
-    const i=Math.floor((t0+x/pxPerSec)*w.rate);if(i<0||i>=n)continue;
-    const lo=w.low[i]/255*mid*0.95,mi=w.mid[i]/255*mid*0.8,hi=w.high[i]/255*mid*0.6;
-    g.fillStyle='#1f6bff';g.fillRect(x,mid-lo,step,lo*2);
-    g.fillStyle='#ff9a2e';g.fillRect(x,mid-mi,step,mi*2);
-    g.fillStyle='#f4f6ff';g.fillRect(x,mid-hi,step,hi*2);
-  }
+  const strip=waveStrip(k,w,W,H,t0);
+  g.drawImage(strip.canvas,Math.round((t0-strip.t0)*pxPerSec),0,W,H,0,0,W,H);
   if(pos>0){g.fillStyle='#00000055';g.fillRect(0,0,W/2,H)}
   // beat grid
   if(d.bpm){const bs=60/d.bpm;let b=Math.ceil((t0-d.first_beat)/bs);
@@ -909,27 +1236,63 @@ function setVu(id,level){
   if(el._n===n)return;el._n=n;
   [...el.children].forEach((seg,i)=>{seg.className=i<n?(i>=12?'r':i>=9?'y':'g'):''});
 }
-function frame(){
-  if(S&&S.active){
-    for(const k of DECKS){
-      const d=S.decks[k];const pos=livePos(d);
-      drawWave(k,d,pos);drawOverview(k,d,pos);
-      const el=$('.deck-'+k);const jog=$('.jog',el);
-      const ang=pos*360/1.8;
-      $('.plate',jog).style.transform=`rotate(${ang}deg)`;
-      const img=$('.hub img',jog);img.style.transform=`rotate(${ang}deg)`;
-      jog.style.setProperty('--p',d.loaded&&d.duration?(pos/d.duration).toFixed(4):0);
-      const sd=$('#sd'+k);
-      const remain=d.loaded?d.duration-pos:0;
-      const r=$('[data-remain]',sd),e=$('[data-elapsed]',sd),bars=$('[data-bars]',sd);
-      if(r){r.textContent='-'+fmt(remain,true);r.classList.toggle('low',d.playing&&remain<30);}
-      if(e)e.textContent=fmt(pos)+' / '+fmt(d.duration);
-      if(bars)bars.textContent=d.loaded?beatText(d,pos):'';
-      setVu(k,d.level);
-    }
-    setVu('L',S.mixer.level[0]);setVu('R',S.mixer.level[1]);
+// 30 frames a second is smooth for waveforms and platters; a 120 Hz screen
+// would otherwise redraw everything 120 times a second.
+const FRAME_MS=1000/30;
+let lastFrame=0;
+const drawn={};          // deck -> what its canvases last showed, to skip identical frames
+function setHTML(el,html){if(el&&el._h!==html){el._h=html;el.innerHTML=html}}
+function setText(el,text){if(el&&el._t!==text){el._t=text;el.textContent=text}}
+// The platters turn on the compositor (Web Animations): smooth at the
+// screen's full refresh rate, almost free for the page. 30 times a second
+// their speed and angle are lined up with the song (pitch, scratches,
+// seeks). Turning them from JS every frame cost a lot more, and at 30 fps
+// their 4-degree grooves aliased into a slow crawl.
+const TURN_MS=1800;                    // one turn of the record at normal speed (33 1/3 rpm)
+function platterAnims(jog){
+  if(!jog._anims){
+    const kf=[{transform:'rotate(0deg)'},{transform:'rotate(360deg)'}];
+    jog._anims=[$('.plate',jog),$('.hub img',jog)].map(el=>{el.style.transform='';return el.animate(kf,{duration:TURN_MS,iterations:Infinity})});
   }
+  return jog._anims;
+}
+function spin(){
+  for(const k of DECKS){
+    const d=S.decks[k];const jog=$('.deck-'+k+' .jog');if(!jog)continue;
+    const rate=d.loaded?(d.rate||0):0;
+    const want=((livePos(d)*1000)%TURN_MS+TURN_MS)%TURN_MS;
+    for(const a of platterAnims(jog)){
+      if(a.playbackRate!==rate)a.updatePlaybackRate(rate);
+      const now=((a.currentTime||0)%TURN_MS+TURN_MS)%TURN_MS;
+      let off=Math.abs(now-want);off=Math.min(off,TURN_MS-off);
+      if(off>40)a.currentTime=want;   // drifted, seeked or scratched: snap to the song
+    }
+  }
+}
+function frame(t){
   requestAnimationFrame(frame);
+  if(!(S&&S.active))return;
+  if(t-lastFrame<FRAME_MS-2)return;
+  lastFrame=t;
+  spin();
+  for(const k of DECKS){
+    const d=S.decks[k];const pos=livePos(d);
+    const key=[stateAt,pos.toFixed(3),cv['wave'+k]?.width,d.wave_id].join('|');
+    if(drawn[k]===key)continue;         // a stopped deck with nothing new: nothing to draw
+    drawn[k]=key;
+    drawWave(k,d,pos);drawOverview(k,d,pos);
+    const jog=$('.deck-'+k+' .jog');
+    const pr=d.loaded&&d.duration?(pos/d.duration).toFixed(3):'0';
+    if(jog._p!==pr){jog._p=pr;jog.style.setProperty('--p',pr)}
+    const sd=$('#sd'+k);
+    const remain=d.loaded?d.duration-pos:0;
+    const r=$('[data-remain]',sd),e=$('[data-elapsed]',sd),bars=$('[data-bars]',sd);
+    if(r){setText(r,'-'+fmt(remain,true));const low=d.playing&&remain<30;if(r._low!==low){r._low=low;r.classList.toggle('low',low)}}
+    setText(e,fmt(pos)+' / '+fmt(d.duration));
+    setText(bars,d.loaded?beatText(d,pos):'');
+    setVu(k,d.level);
+  }
+  setVu('L',S.mixer.level[0]);setVu('R',S.mixer.level[1]);
 }
 
 // ---------------------------------------------------------------- start
@@ -955,7 +1318,7 @@ async function init(){
   if(token){try{await fetch(base+'api/session',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({token,guild_id:guildId})})}catch(_){}}
   roomName();
   await poll();
-  const loop=async()=>{await poll();setTimeout(loop,document.hidden?1500:220)};loop();
+  const loop=async()=>{await poll();setTimeout(loop,document.hidden?2000:300)};loop();
   requestAnimationFrame(frame);
 }
 init();

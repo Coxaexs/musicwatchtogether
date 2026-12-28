@@ -2,6 +2,7 @@
 .env
 .env.local
 *.key
+secrets/
 friend.conf
 friend*.conf
 *.pem
@@ -19,10 +20,13 @@ venv/
 # ---- large media / caches ----
 musics/
 lyrics/
+musixmatch/
+lyrics_picks/
 watch_cache/
 stems_cache/
 dj_settings.json
 dj_sessions.json
+dj_mixes.json
 data/
 .restart
 reels_cache/
@@ -72,3 +76,12 @@ musicbot.sqlite3*
 .claude/
 dislikes.json
 youtube-cookies.txt
+
+# ---- the loop crate (rebuilt by loops.py build; ratings are live) ----
+loops/
+radio_bags.json
+stems_cache_frames.json
+
+# ---- Oracle prep results (huddle scripts/oracle-prep/prep_sync.py) ----
+music_lufs.json
+music_clusters.json

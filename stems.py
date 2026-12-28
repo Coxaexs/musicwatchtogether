@@ -7,10 +7,26 @@ disk cache when it has one, and otherwise queues the track for the worker.
 
 Results are int16 arrays of shape (3, n, 2): drums, bass, vocals at 48 kHz,
 aligned with the deck's audio. "Other" is derived by the engine as the mix
-minus those three.
+minus every stored stem.
+
+Guitar and piano: songs upgraded on Oracle (huddle-ops stems-sync) also have
+"<hash>.gp.npy", int16 (2, n, 2) from htdemucs_6s, aligned the same way.
+
+Storage: either raw arrays (<hash>.npy, <hash>.gp.npy; what the separator
+writes) or lossless FLAC (<hash>.stems.flac with 6 channels = drums, bass,
+vocals L/R; <hash>.gp.flac with 4). FLAC is about a third of the size, which
+is what lets the whole library have stems (huddle-ops stems-sync converts
+the cache and installs Oracle's splits that way). Readers take either.
+Songs without it simply have no separate guitar / piano: those stay in
+"other". See extras() and StemGains.
 
 Set DJ_STEMS=0 to turn it off. Without the worker venv it is off too, and the
 booth simply works without stems.
+
+Set DJ_STEMS_LOCAL=0 to never split on this machine: songs that already have
+stems (from Oracle via huddle-ops stems-sync, or the cache) keep working, and
+songs without them play without stems until Oracle has split them. Home's disk
+and CPU cannot take Demucs next to the live chat server (2026-11-17 outage).
 
 Beyond the DJ booth, the cache also serves:
   * karaoke: instrumental() writes "<hash>.inst.flac" (the mix minus vocals),
@@ -38,6 +54,37 @@ logger = logging.getLogger("MusicBot.Stems")
 HERE = os.path.dirname(os.path.abspath(__file__))
 NAMES = ("drums", "bass", "vocals")          # stored, in this order
 CONTROLS = ("drums", "bass", "vocals", "other")
+EXTRA_NAMES = ("guitar", "piano")             # only some songs have these (extras())
+ALL_CONTROLS = CONTROLS + EXTRA_NAMES
+
+
+class StemGains(dict):
+    """A deck's stem gains, every control at 1.0 to start.
+
+    "other" means everything but drums, bass and vocals, so setting it also
+    sets guitar and piano unless the same call sets them too. Every move
+    written before guitar and piano existed (other=0 to take the music out)
+    keeps doing what it says. set_one() changes a single control (the booth's
+    buttons: muting "other" leaves the guitar playing).
+    """
+
+    def __init__(self, values=None):
+        super().__init__({name: 1.0 for name in ALL_CONTROLS})
+        if values:
+            self.update(values)
+
+    def update(self, *args, **kwargs):
+        new = dict(*args, **kwargs)
+        if "other" in new:
+            for name in EXTRA_NAMES:
+                new.setdefault(name, new["other"])
+        dict.update(self, new)
+
+    def __setitem__(self, key, value):
+        self.update({key: value})
+
+    def set_one(self, key, value):
+        dict.__setitem__(self, key, value)
 PYTHON = os.environ.get("DJ_STEMS_PYTHON") or os.path.join(HERE, "stems-env", "bin", "python")
 WORKER = os.path.join(HERE, "stems_worker.py")
 DATA_DIR = os.getenv("DATA_DIR") or HERE
@@ -47,11 +94,27 @@ IDLE_SECONDS = 15 * 60                       # free the GPU after this long unus
 JOB_TIMEOUT = 15 * 60
 
 
+_enabled_cache = (0.0, False, None)          # (checked at, answer, for which PYTHON)
+
+
+def local_enabled():
+    """Whether this machine may run the Demucs worker itself (DJ_STEMS_LOCAL)."""
+    return os.environ.get("DJ_STEMS_LOCAL", "1") != "0"
+
+
 def enabled():
+    """Whether stem separation is on. Asked many times a second (booth state, every
+    deck load), and the venv lives on a hard disk that can take seconds to answer,
+    so the file check is cached for 30 s."""
+    global _enabled_cache
     import config
-    if not getattr(config, "STEMS_ENABLED", True):
+    if not getattr(config, "STEMS_ENABLED", True) or os.environ.get("DJ_STEMS", "1") == "0":
         return False
-    return os.environ.get("DJ_STEMS", "1") != "0" and os.path.exists(PYTHON)
+    at, ok, python = _enabled_cache
+    if time.monotonic() - at > 30 or python != PYTHON:
+        ok = os.path.exists(PYTHON)
+        _enabled_cache = (time.monotonic(), ok, PYTHON)
+    return ok
 
 
 _gpu_checked = (0.0, False)
@@ -132,11 +195,128 @@ def stems_path(digest):
     return os.path.join(CACHE_DIR, digest + ".npy")
 
 
+def extra_path(digest):
+    return os.path.join(CACHE_DIR, digest + ".gp.npy")
+
+
+def stems_flac_path(digest):
+    return os.path.join(CACHE_DIR, digest + ".stems.flac")
+
+
+def extra_flac_path(digest):
+    return os.path.join(CACHE_DIR, digest + ".gp.flac")
+
+
+def source_path(digest):
+    """A text file naming the downloaded song the stems were made from (library songs)."""
+    return os.path.join(CACHE_DIR, digest + ".src")
+
+
+def song_files(digest):
+    """Every file the cache can hold for a song."""
+    return [stems_path(digest), stems_flac_path(digest), instrumental_path(digest),
+            extra_path(digest), extra_flac_path(digest), source_path(digest)]
+
+
+def _source_audio(digest):
+    """The song's audio from its downloaded file, if a .src names one that still decodes
+    to exactly these samples (a re-download or a different ffmpeg would not)."""
+    try:
+        with open(source_path(digest), encoding="utf-8") as f:
+            path = f.read().strip()
+    except OSError:
+        return None
+    if not path or not os.path.exists(path):
+        return None
+    audio = decode(path)
+    return audio if track_hash(audio) == digest else None
+
+
+def has_stems(digest):
+    return bool(digest) and (os.path.exists(stems_path(digest)) or os.path.exists(stems_flac_path(digest)))
+
+
+def _stem_file(digest):
+    """The file holding a song's main stems (raw first), or None."""
+    for path in (stems_path(digest), stems_flac_path(digest)):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def read_flac_stems(path, parts):
+    """A FLAC of `parts` stereo stems -> int16 (parts, n, 2)."""
+    result = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", path, "-f", "s16le",
+                             "-ac", str(parts * 2), "-ar", str(SR), "pipe:1"], capture_output=True, timeout=300)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode(errors="replace").strip()[-200:] or "could not read " + path)
+    data = np.frombuffer(result.stdout, dtype="<i2")
+    data = data[: len(data) // (parts * 2) * parts * 2]
+    return np.ascontiguousarray(data.reshape(-1, parts, 2).transpose(1, 0, 2))
+
+
+def load_stems(digest):
+    """A song's (3, n, 2) stems from whichever file it has; marks the song used (LRU)."""
+    path = _stem_file(digest)
+    if path is None:
+        raise FileNotFoundError(digest)
+    data = np.load(path) if path.endswith(".npy") else read_flac_stems(path, len(NAMES))
+    try:
+        os.utime(path)                       # LRU: recently used survives pruning
+    except OSError:
+        pass
+    return data
+
+
+def stem_frames(digest):
+    """Length (frames) of a song's stems, without reading them all."""
+    path = _stem_file(digest)
+    if path is None:
+        raise FileNotFoundError(digest)
+    if path.endswith(".npy"):
+        return np.load(path, mmap_mode="r").shape[1]
+    # The DJ asks this on the event loop that sends room audio: ffprobe only once per file.
+    return _frames_of(digest, path, os.path.getsize(path))
+
+
+def _probe_frames(path):
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                          "stream=duration_ts", "-of", "csv=p=0", path], capture_output=True, text=True, timeout=30)
+    return int(out.stdout.strip())
+
+
+def extras(keys=None, audio=None, frames=None):
+    """Guitar and piano for a song, int16 (2, n, 2), or None when it has none.
+
+    Found by the song's track keys (a song rebuilt from the cache) or by
+    hashing its decoded audio; `frames` (default: len(audio)) must match.
+    """
+    digest = lookup(keys) if keys else None
+    if digest is None and audio is not None:
+        digest = track_hash(audio)
+    if not digest:
+        return None
+    path = next((p for p in (extra_path(digest), extra_flac_path(digest)) if os.path.exists(p)), None)
+    if not path:
+        return None
+    try:
+        data = np.load(path) if path.endswith(".npy") else read_flac_stems(path, len(EXTRA_NAMES))
+    except (OSError, ValueError, RuntimeError) as error:
+        logger.warning("Could not read guitar/piano for %s: %s", digest, error)
+        return None
+    want = frames if frames is not None else (len(audio) if audio is not None else data.shape[1])
+    if data.shape[0] != len(EXTRA_NAMES) or data.shape[2:] != (2,) or data.shape[1] != want:
+        logger.warning("Guitar/piano for %s has shape %s, expected %d frames", digest, data.shape, want)
+        return None
+    return data
+
+
 def instrumental_path(digest):
     return os.path.join(CACHE_DIR, digest + ".inst.flac")
 
 
 def _load(path):
+    """Stems from a raw .npy path (what the separator just wrote)."""
     stems = np.load(path)
     os.utime(path)                           # LRU: recently used survives pruning
     return stems
@@ -164,12 +344,43 @@ def load_index():
     return data
 
 
+_index_memo = (None, None, None, 0.0)    # (index path, file stamp, parsed index, when the stamp was checked)
+
+
+def index_for_reading():
+    """The stems index for lookups, parsed again only when the file changed (checked every 2 s).
+
+    The DJ looks songs up while it picks the next one, on the event loop that sends room audio,
+    and parsing the whole index (430 KB) each time stalled it. Callers must not change what they
+    get back; writers use load_index() under _index_lock.
+    """
+    global _index_memo
+    path = _index_file()
+    memo_path, stamp, data, checked = _index_memo
+    if memo_path != path:
+        data = None
+    now = time.monotonic()
+    if data is not None and now - checked < 2:
+        return data
+    try:
+        st = os.stat(path)
+        current = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        current = None
+    if data is None or current is None or current != stamp:
+        data = load_index()
+    _index_memo = (path, current, data, now)
+    return data
+
+
 def _save_index(data):
+    global _index_memo
     os.makedirs(CACHE_DIR, exist_ok=True)
     tmp = _index_file() + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
     os.replace(tmp, _index_file())
+    _index_memo = (None, None, None, 0.0)
 
 
 def remember(keys, digest, title=None):
@@ -186,10 +397,10 @@ def remember(keys, digest, title=None):
 
 def lookup(keys):
     """Hash of a song whose stems are on disk, from any of its track keys."""
-    tracks = load_index()["tracks"]
+    tracks = index_for_reading()["tracks"]
     for key in keys or ():
         entry = tracks.get(key) if key else None
-        if entry and os.path.exists(stems_path(entry["hash"])):
+        if entry and has_stems(entry["hash"]):
             return entry["hash"]
     return None
 
@@ -227,17 +438,64 @@ def pin(digest, reason):
 
 
 def pinned():
-    return set(load_index()["pins"])
+    return set(index_for_reading()["pins"])
 
 
 _library_cache = (None, [])
+
+#: Each stems file's length in frames, by path and size, kept on disk: ffprobing every FLAC took about a minute for
+#: 800 songs, and library() reads them all again whenever the cache changes. The files are write-once, so the size
+#: tells a rebuilt one apart. (Beside CACHE_DIR, not in it: writing there would change library()'s stamp.)
+def _frames_file():
+    return CACHE_DIR.rstrip("/\\") + "_frames.json"
+
+_frames_memo = None
+_frames_dirty = False
+_frames_lock = threading.Lock()
+
+
+def _frames_of(digest, path, size):
+    """stem_frames(digest), from the memo when it measured this same file."""
+    global _frames_memo, _frames_dirty
+    with _frames_lock:
+        if _frames_memo is None:
+            try:
+                with open(_frames_file(), encoding="utf-8") as f:
+                    _frames_memo = json.load(f)
+            except (OSError, ValueError):
+                _frames_memo = {}
+        known = _frames_memo.get(path)
+    if known and known[0] == size:
+        return known[1]
+    frames = _probe_frames(path) if not path.endswith(".npy") else stem_frames(digest)
+    with _frames_lock:
+        _frames_memo[path] = [size, frames]
+        _frames_dirty = True
+    return frames
+
+
+def _save_frames():
+    global _frames_dirty
+    with _frames_lock:
+        if not _frames_dirty:
+            return
+        _frames_dirty = False
+        data = json.dumps(_frames_memo)
+    tmp = _frames_file() + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, _frames_file())
+    except OSError:
+        logger.debug("Could not save the stems frame memo", exc_info=True)
 
 
 def library():
     """Every song with stems on disk, most recently used first.
 
     One entry per separated song: {"hash", "title", "youtube" (video id or
-    None), "keys", "seconds", "karaoke" (instrumental ready), "pinned",
+    None), "keys", "seconds", "karaoke" (instrumental ready), "extra" (guitar /
+    piano too), "pinned",
     "used" (epoch of last use)}. Songs whose stems file was pruned are left
     out. Reading this never touches the files, so browsing the list doesn't
     change what the cache keeps.
@@ -262,21 +520,24 @@ def library():
             song["youtube"] = key[3:]
     out = []
     for digest, song in songs.items():
-        path = stems_path(digest)
+        path = _stem_file(digest)
         try:
-            used = os.path.getmtime(path)
-            frames = np.load(path, mmap_mode="r").shape[1]
-        except (OSError, ValueError, IndexError):
+            st = os.stat(path)
+            used = st.st_mtime
+            frames = _frames_of(digest, path, st.st_size)
+        except (OSError, ValueError, IndexError, TypeError):
             continue
         song.update(
             title=song["title"] or "Unknown",
             seconds=int(frames / SR),
             karaoke=os.path.exists(instrumental_path(digest)),
+            extra=os.path.exists(extra_path(digest)) or os.path.exists(extra_flac_path(digest)),
             pinned=digest in data["pins"],
             used=used,
         )
         out.append(song)
     out.sort(key=lambda song: song["used"], reverse=True)
+    _save_frames()
     _library_cache = (stamp, out)
     return [dict(item) for item in out]
 
@@ -286,7 +547,7 @@ def forget(keys):
     digest = lookup(keys)
     if not digest:
         return
-    for path in (stems_path(digest), instrumental_path(digest)):
+    for path in song_files(digest):
         try:
             os.remove(path)
         except OSError:
@@ -311,7 +572,7 @@ def forget_song(keys):
             data["pins"].pop(digest, None)
         _save_index(data)
     for digest in digests:
-        for path in (stems_path(digest), instrumental_path(digest)):
+        for path in song_files(digest):
             try:
                 os.remove(path)
             except OSError:
@@ -328,7 +589,7 @@ def _prune():
     except OSError:
         return
     for name in names:
-        if not (name.endswith(".npy") or name.endswith(".inst.flac")):
+        if not name.endswith((".npy", ".inst.flac", ".stems.flac", ".gp.flac", ".src")):
             continue
         digest = name.split(".", 1)[0]
         if digest in keep:
@@ -343,7 +604,7 @@ def _prune():
     for digest in sorted(sizes, key=used.get, reverse=True):
         total += sizes[digest]
         if total > CACHE_BYTES:
-            for path in (stems_path(digest), instrumental_path(digest)):
+            for path in song_files(digest):
                 try:
                     os.remove(path)
                 except OSError:
@@ -385,10 +646,23 @@ def local_audio(keys):
     fetching it from YouTube again (stream links expire and get throttled).
     """
     digest = lookup(keys)
-    if not digest or not os.path.exists(instrumental_path(digest)):
+    if not digest:
         return None
+    if not os.path.exists(instrumental_path(digest)):
+        # A library song: no instrumental is kept, its download is the audio.
+        if not os.path.exists(source_path(digest)):
+            return None
+        try:
+            audio = _source_audio(digest)
+            if audio is None:
+                return None
+            stems = load_stems(digest)
+        except Exception as error:
+            logger.warning("Could not load %s from its download: %s", digest, error)
+            return None
+        return (audio, stems) if stems.shape[1] == len(audio) else None
     try:
-        stems = _load(stems_path(digest))
+        stems = load_stems(digest)
         inst = decode(instrumental_path(digest))
     except Exception as error:
         logger.warning("Could not rebuild %s from the cache: %s", digest, error)
@@ -514,8 +788,11 @@ class Separator:
         loop = asyncio.get_running_loop()
         key = await loop.run_in_executor(None, track_hash, audio)
         path = os.path.join(CACHE_DIR, key + ".npy")
-        if os.path.exists(path):
-            return await loop.run_in_executor(None, _load, path)
+        if has_stems(key):
+            return await loop.run_in_executor(None, load_stems, key)
+        if not local_enabled():
+            # Stems are made on Oracle only; this song waits for stems-sync.
+            return None
         if background:
             # Yield to listeners, to a live DJ set, and to a hot GPU (whose
             # jobs would otherwise fall back to the CPU).
@@ -532,8 +809,8 @@ class Separator:
             # The deck may have moved on while this waited behind another song.
             if not wanted():
                 return None
-            if os.path.exists(path):
-                return await loop.run_in_executor(None, _load, path)
+            if has_stems(key):
+                return await loop.run_in_executor(None, load_stems, key)
             os.makedirs(CACHE_DIR, exist_ok=True)
             self.current = {"title": title or "Song in the DJ booth", "started": time.monotonic(),
                             "seconds": len(audio) / SR}
@@ -599,7 +876,9 @@ def status():
                    "device": sep.device}
     average = (sum(sep.ratios) / len(sep.ratios)) * 200 if sep.ratios else None     # a typical 200 s song
     try:
-        library_count = sum(1 for name in os.listdir(CACHE_DIR) if name.endswith(".npy") and name != "index.json")
+        library_count = len({name.split(".", 1)[0] for name in os.listdir(CACHE_DIR)
+                             if (name.endswith(".npy") and not name.endswith(".gp.npy"))
+                             or name.endswith(".stems.flac")})
     except OSError:
         library_count = 0
     return {"current": current, "finished": sep.finished, "failed": sep.failed,

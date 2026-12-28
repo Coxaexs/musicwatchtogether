@@ -14,28 +14,37 @@ import asyncio
 import concurrent.futures
 from types import SimpleNamespace
 import hashlib
+import hmac
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import shutil
 import struct
 import time
 
+from urllib.parse import quote
+
 import aiohttp
 from aiohttp import web
 
+import club
 import config
 import dj
+import albums
 import huddle
 import mixer
 import songlib
+import stations
 import stem_mixes
 import stems
-from music import Song, get_autocomplete_suggestions, state_store
+import words
+from music import Song, get_autocomplete_suggestions, state_store, ytdl_playlist
+from musixmatch import MusixmatchLyrics
 from security import SlidingWindowLimiter, client_identity
-from storage import save_bytes_atomic, save_json
+from storage import load_json, save_bytes_atomic, save_json
 
 logger = logging.getLogger('MusicBot.WebUI')
 
@@ -105,6 +114,8 @@ def _pair_key(entries, index):
 
 
 def _playlist_mix(guild_id, owner, name):
+    if owner == 'global':                       # a playlist shown in every room keeps one mix
+        guild_id, owner = '*', 'shared'
     mixes = state_store.load('playlist_mixes', {})
     record = mixes.get(str(guild_id), {}).get(owner, {}).get(name) or {}
     return {'enabled': bool(record.get('enabled')),
@@ -112,9 +123,37 @@ def _playlist_mix(guild_id, owner, name):
 
 
 def _save_playlist_mix(guild_id, owner, name, record):
+    if owner == 'global':
+        guild_id, owner = '*', 'shared'
     mixes = state_store.load('playlist_mixes', {})
     mixes.setdefault(str(guild_id), {}).setdefault(owner, {})[name] = record
     state_store.save('playlist_mixes', mixes)
+
+
+def _playlist_creators(guild_id):
+    """Who made each of a Hoffle room's playlists: {name: Hoffle account id}."""
+    return state_store.load('playlist_creators', {}).get(str(guild_id), {})
+
+
+def _save_playlist_creator(guild_id, name, creator):
+    """Remembers who made a playlist, or forgets it with creator=None."""
+    creators = state_store.load('playlist_creators', {})
+    room = creators.setdefault(str(guild_id), {})
+    if creator:
+        room[name] = creator
+    else:
+        room.pop(name, None)
+    state_store.save('playlist_creators', creators)
+
+
+def _may_change_playlist(creators, owner, name, actor):
+    """A Hoffle room's playlist changes only for an admin or whoever made it.
+
+    Lists older than these records and the ones shown in every room have no
+    creator, so they are admin-only. `actor` is (Hoffle account id, admin?).
+    """
+    person, admin = actor
+    return admin or bool(person and owner != 'global' and creators.get(name) == person)
 
 
 def playlist_mix_specs(guild_id, owner, name, entries):
@@ -273,6 +312,25 @@ _stem_requests = {}
 _stem_queue = None
 STEMS_PIN = 'stems-playlist'
 
+#: Errors no retry will fix: the video itself can't be fetched from here.
+_PERMANENT_STEM_ERRORS = ('age-restricted', 'confirm your age', 'private video', 'video is unavailable',
+                          'has been removed', 'not available in your country', 'members-only', 'members only')
+#: How long background requests (stem mixes, every 10 min) leave a failed song alone. Someone asking
+#: for the song still tries at once. Before this, an age-restricted song a mix borrowed was fetched
+#: from YouTube again every 10 minutes (65 times in Nov 2026).
+STEM_RETRY_AFTER = {'permanent': 7 * 86400, 'other': 3600}
+#: track key -> (when it failed, whether the error was permanent)
+_stem_failures = {}
+
+
+def _stem_retry_waits(key):
+    """True while a background request should not queue this failed song again."""
+    failed = _stem_failures.get(key)
+    if not failed:
+        return False
+    when, permanent = failed
+    return time.time() - when < STEM_RETRY_AFTER['permanent' if permanent else 'other']
+
 
 async def _stem_worker():
     while True:
@@ -286,10 +344,14 @@ async def _stem_worker():
             # songs a stem mix borrowed do.
             await _prepare_entry(entry, pin_reason=STEMS_PIN, background=background)
             _stem_requests.pop(key, None)
+            _stem_failures.pop(key, None)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            logger.warning(f"Could not separate {entry.get('title')!r}: {error}")
+            permanent = any(words in str(error).lower() for words in _PERMANENT_STEM_ERRORS)
+            logger.warning(f"Could not separate {entry.get('title')!r}: {error}"
+                           + (" (background requests leave it alone for a week)" if permanent else ""))
+            _stem_failures[key] = (time.time(), permanent)
             if request:
                 request['status'] = 'failed'
         finally:
@@ -312,6 +374,8 @@ def request_stems(entries, background=False):
             continue
         current = _stem_requests.get(keys[1])
         if current and current['status'] != 'failed':
+            continue
+        if background and _stem_retry_waits(keys[1]):
             continue
         _stem_requests[keys[1]] = {'title': entry.get('title') or 'Unknown', 'status': 'queued'}
         _stem_queue.put_nowait((entry, background))
@@ -479,14 +543,15 @@ async def _warm_top_songs():
         await asyncio.sleep(TOP_REFRESH_SECONDS)
 
 
-def generate_token(guild_id, user_id=None):
+def generate_token(guild_id, user_id=None, hoffle_user=None, hoffle_admin=False):
     token = secrets.token_urlsafe(16)
     # Clean up expired tokens (older than 24 hours)
     now = time.time()
     for k, v in list(temp_tokens.items()):
         if now - v.get('created_at', 0) >= WEB_TOKEN_TTL:
             temp_tokens.pop(k, None)
-    temp_tokens[token] = {'guild_id': guild_id, 'user_id': user_id, 'created_at': now}
+    temp_tokens[token] = {'guild_id': guild_id, 'user_id': user_id, 'created_at': now,
+                          'hoffle_user': hoffle_user, 'hoffle_admin': hoffle_admin}
     _save_tokens()
     return token
 
@@ -516,7 +581,7 @@ def _duration_text(seconds):
     return f'{hours}:{minutes:02d}:{seconds:02d}' if hours else f'{minutes}:{seconds:02d}'
 
 
-def stems_playlist_entries(library):
+def stems_playlist_entries(library, limit=200):
     """The automatic "Stemmed songs" playlist: every song that has stems and a
     YouTube link to play it from, most recently used first. Songs only known by
     a search (no YouTube id in the stems index) are left out, since there is
@@ -534,7 +599,99 @@ def stems_playlist_entries(library):
             'thumbnail': _thumbnail_from_url(url),
             'karaoke': bool(song.get('karaoke')),
         })
-    return entries[:200]
+    return entries[:limit] if limit else entries
+
+
+#: Autoplay leaves near-silent tracks (a speech, an ambient interlude) out of a club or hype night.
+AUTOPLAY_MIN_ENERGY = 0.15
+
+
+def autoplay_entries(entries, vibe='club'):
+    """The library songs autoplay may queue for a DJ set, best first: songs the bot has analysed (so Real DJ can
+    match their tempo, key and energy; it ranks a song it knows nothing about last), then the rest. Outside a
+    chill set, songs it knows to be near silent are left out."""
+    known, unknown = [], []
+    for entry in entries:
+        meta = mixer.cache.get(mixer.track_key(entry.get('url'))) or {}
+        if not meta.get('bpm') or (meta.get('bpm_confidence') or 0) < 0.3:
+            unknown.append(entry)
+        elif vibe != 'chill' and (meta.get('energy') or 0) < AUTOPLAY_MIN_ENERGY:
+            continue
+        else:
+            known.append(entry)
+    return known if len(known) >= 16 else known + unknown
+
+
+def station_entries(station, stemmed, taken=(), count=16, rng=None, heard=()):
+    """Songs for a mood station (stations.py), shuffled: the ones with stems first (the fancy mixes need them), then
+    the station's other songs; none the set has played or the queue holds. `stemmed` is the whole stems library
+    (stems_playlist_entries(library, limit=None)), not just its most recent songs, or a station only ever sees the
+    handful it played lately. `heard` is what the room played lately (huddle.played, newest first): those songs
+    come after every fresh one, the longest ago first, so a station goes round all of itself before repeating."""
+    import stations
+    rng = rng or random.Random()
+    taken = {str(x).lower() for x in taken if x}
+    by_id = {}
+    for entry in stemmed:
+        vid = (mixer.track_key(entry.get('url')) or '')[3:]
+        if vid:
+            by_id[vid] = entry
+    ago = {}                         # youtube id or title -> how many plays ago
+    for n, value in enumerate(heard):
+        value = str(value or '').lower()
+        for key in (value, stations.youtube_id(value)):
+            if key and key not in ago:
+                ago[key] = n
+    with_stems, without, stale = [], [], []
+    for vid, title, _rank in stations.songs(station):
+        entry = by_id.get(vid)
+        url = f"https://www.youtube.com/watch?v={vid}"
+        names = {(title or '').lower(), url.lower(), (entry.get('title') or '').lower() if entry else ''} - {''}
+        if names & taken:
+            continue
+        if not entry and not title:
+            continue
+        song = entry or {'title': title, 'url': url, 'source_type': 'youtube', 'thumbnail': _thumbnail_from_url(url)}
+        last = min([ago[k] for k in names | {vid.lower()} if k in ago], default=None)
+        if last is not None:
+            stale.append((-last, rng.random(), song))
+        else:
+            (with_stems if entry else without).append(song)
+    rng.shuffle(with_stems)
+    rng.shuffle(without)
+    stale.sort(key=lambda x: x[:2])
+    return (with_stems + without + [song for *_k, song in stale])[:count]
+
+
+#: Lyrics someone in Hoffle picked by hand ("Wrong lyrics?"), one folder per
+#: Hoffle server, so a pick only changes that server's lyrics.
+LYRICS_PICKS_DIR = os.path.join(DATA_DIR, 'lyrics_picks')
+
+
+def _pick_scope(value):
+    return re.sub(r'[^A-Za-z0-9_-]', '', str(value or ''))[:64] or 'all'
+
+
+def _lyrics_source(source, track, artist, lrclib_id=None):
+    """Where lyrics came from and a page about them there, for Hoffle's
+    "Lyrics from …" line: lrclib's own track page when its id is known (else
+    an lrclib search), or the song's Musixmatch page."""
+    if source == 'musixmatch':
+        def slug(text):
+            text = re.sub(r"[^\w\s'-]+", ' ', str(text or ''))
+            return quote(re.sub(r'\s+', '-', text.strip()))
+        url = (f'https://www.musixmatch.com/lyrics/{slug(artist)}/{slug(track)}'
+               if slug(artist) and slug(track) else 'https://www.musixmatch.com/')
+        return {'source': 'musixmatch', 'source_url': url}
+    try:
+        lrclib_id = int(lrclib_id) if lrclib_id else None
+    except (TypeError, ValueError):
+        lrclib_id = None
+    if lrclib_id:
+        return {'source': 'lrclib', 'source_url': f'https://lrclib.net/tracks/{lrclib_id}'}
+    words = ' '.join(str(part) for part in (artist, track) if part).strip()
+    return {'source': 'lrclib',
+            'source_url': f'https://lrclib.net/search/{quote(words)}' if words else 'https://lrclib.net/'}
 
 
 def _thumbnail_from_url(url, thumbnail=None):
@@ -600,11 +757,29 @@ def _image_dimensions(image, extension):
     return None
 
 
+#: What Hoffle may call with its bot key (HOFFLE_BOT_KEY). Everything else on
+#: the dashboard stays behind the dashboard password.
+HOFFLE_BOT_PATHS = re.compile(
+    r'^/api/(?:'
+    r'admin/(?:huddle-link|watch-ticket|watch-command|musixmatch)'
+    r'|huddle/(?:resolve|search|album)'
+    r'|albums'
+    r'|autocomplete'
+    r'|lyrics/(?:search|candidates|pick|ask-musixmatch)'
+    r'|words'
+    r'|library/(?:songs|delete)'
+    r'|guilds(?:/[^/]+(?:/(?:action|play|lyrics|playlists|dj))?)?'
+    r')$')
+
+
 class WebUI:
     def __init__(self, bot):
         self.bot = bot
         self.lyrics_cache = {}
         self.playlist_lock = None
+        self._musixmatch = None
+        self._search_cache = {}
+        self._album_cache = {}
 
     def _playlist_lock(self):
         if self.playlist_lock is None:
@@ -643,7 +818,17 @@ class WebUI:
             secure=request.secure or forwarded_proto == 'https',
             samesite='Strict', path='/')
 
+    def _hoffle_bot(self, request):
+        """Hoffle calling with its bot key, on a route that key may use."""
+        key = config.HOFFLE_BOT_KEY
+        if not key or not HOFFLE_BOT_PATHS.match(request.path):
+            return False
+        sent = request.headers.get('Authorization', '')
+        return hmac.compare_digest(sent.encode(), f'Bearer {key}'.encode())
+
     def _authorized(self, request):
+        if self._hoffle_bot(request):
+            return True
         supplied = self._supplied_token(request)
         
         # Passwords are exchanged at /api/session; API calls only accept an
@@ -661,7 +846,9 @@ class WebUI:
         return False
 
     def _authorized_admin(self, request):
-        """Only a master-password session may use the cross-product admin API."""
+        """Only a master-password session or Hoffle's bot key may use the cross-product admin API."""
+        if self._hoffle_bot(request):
+            return True
         info = _valid_token_info(self._supplied_token(request))
         return bool(info and info.get('kind') == 'session'
                     and info.get('guild_id') is None)
@@ -681,6 +868,20 @@ class WebUI:
         """Discord user carried by the validated invitation session."""
         token_info = _valid_token_info(self._supplied_token(request))
         return token_info.get('user_id') if token_info else None
+
+    def _playlist_actor(self, request, fields):
+        """(Hoffle account, admin?) behind a change to a Hoffle room's playlists.
+
+        Hoffle names who it acts for in `fields` (the body or the query); a /web
+        link carries the person it was made for, and cannot claim anyone else.
+        The dashboard password on its own may change anything.
+        """
+        if self._authorized_admin(request):
+            by = str(fields.get('by') or '').strip()
+            return (by, fields.get('admin') in (True, '1')) if by else (None, True)
+        info = _valid_token_info(self._supplied_token(request)) or {}
+        return info.get('hoffle_user'), bool(info.get('hoffle_admin'))
+
     def _acting_member(self, request, guild):
         user_id = self._get_acting_user_id(request)
         member = guild.get_member(user_id) if user_id else None
@@ -751,6 +952,8 @@ class WebUI:
             'volume': int(player.volume * 100),
             'loop': 'song' if player.loop else ('queue' if player.loop_queue else 'off'),
             'autoplay': player.autoplay,
+            'radio': getattr(player, 'radio', None),
+            'radio_stations': stations.catalog(),
             'artist_diversity': player.artist_diversity,
             'vibe_match': player.vibe_match,
             'audio_filter': player.audio_filter or 'off',
@@ -763,6 +966,7 @@ class WebUI:
             'sleep_timer_ends_at': player.sleep_timer_ends_at,
             'is_247': player.is_247_mode,
             'current': current,
+            'stems_available': stems.enabled(),
             'queue': [_song_json(s) for s in list(player.queue)[:100]],
             'queue_length': len(player.queue),
             'history': [_song_json(s) for s in list(player.history)[:10]],
@@ -953,8 +1157,42 @@ class WebUI:
         if not channel_id or len(channel_id) > 100:
             return web.json_response({'error': 'channel_id required'}, status=400)
         guild_id = huddle.PREFIX + channel_id
-        token = generate_token(guild_id, None)
+        # Who it is for, so the link can only do to playlists what they may.
+        token = generate_token(guild_id, None, hoffle_user=str(body.get('by') or '').strip() or None,
+                               hoffle_admin=body.get('admin') is True)
         return web.json_response({'guild_id': guild_id, 'token': token})
+
+    async def api_admin_watch_ticket(self, request):
+        """Hoffle letting one of its members into a Watch/Reels Together room.
+
+        Hoffle has already checked the member may be in that voice room; the
+        ticket is one-time and lasts two minutes (watchtogether.issue_ticket).
+        """
+        if not getattr(config, 'WATCHTOGETHER_ENABLED', True):
+            return web.json_response({'error': 'Watch Together is turned off on the bot'}, status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        import watchtogether
+        try:
+            return web.json_response(watchtogether.issue_ticket(body if isinstance(body, dict) else {}))
+        except ValueError as exc:
+            return web.json_response({'error': str(exc)}, status=400)
+
+    async def api_admin_watch_command(self, request):
+        """Hoffle's /watch <link> and /reels <topics> acting on a room."""
+        if not getattr(config, 'WATCHTOGETHER_ENABLED', True):
+            return web.json_response({'error': 'Watch Together is turned off on the bot'}, status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        import watchtogether
+        try:
+            return web.json_response(await watchtogether.command(body if isinstance(body, dict) else {}))
+        except (ValueError, RuntimeError) as exc:
+            return web.json_response({'error': str(exc)}, status=400)
 
     # ------------------------------------------------------------ playlist mix
 
@@ -974,7 +1212,7 @@ class WebUI:
         owner = cog.resolve_playlist_owner(data, guild.id, user_id, name)
         if not owner:
             raise web.HTTPNotFound(text=f'No playlist named {name}.')
-        entries = cog._bucket_for(data.get(str(guild.id), {}), owner).get(name, [])
+        entries = cog._bucket_for(data.get(cog._guild_for(guild.id, owner), {}), owner).get(name, [])
         return data, entries, owner, _playlist_mix(guild.id, owner, name)
 
     def _mix_json(self, guild, name, entries, record):
@@ -1075,7 +1313,7 @@ class WebUI:
                 order = [known[i] for i in mixer.smart_order([metas[i] for i in known])]
                 order += [i for i in range(len(entries)) if i not in set(known)]
                 reordered = [entries[i] for i in order]
-                self.cog._bucket_for(data.setdefault(str(guild.id), {}), owner)[name] = reordered
+                self.cog._bucket_for(data.setdefault(self.cog._guild_for(guild.id, owner), {}), owner)[name] = reordered
                 self.cog._write_playlists(data)
                 entries = reordered
             else:
@@ -1176,6 +1414,7 @@ class WebUI:
         if not session:
             return web.json_response(dj.inactive_state())
         full = request.query.get('full') == '1'
+        session.watched_at = time.monotonic()        # somebody has the booth open: what they do has to be heard at once
         state = session.state(full=full)
         if full:
             state['catalog'] = dj.catalog()
@@ -1199,6 +1438,10 @@ class WebUI:
                     session = await dj.start_huddle(huddle.channel_id_from(key), auto=auto)
                 else:
                     session = await dj.start_discord(player, auto=auto)
+            elif op == 'club':
+                if player is not None:
+                    raise ValueError('The club is in Hoffle rooms.')
+                session = await self._start_club(key, body.get('vibe'), body.get('mode'), body.get('station'))
             elif op == 'stop':
                 session = dj.sessions.get(key)
                 if session:
@@ -1218,6 +1461,93 @@ class WebUI:
         if body.get('full'):
             state['catalog'] = dj.catalog()
         return web.json_response(state)
+
+    async def api_dj_preview(self, request):
+        """The mix editor's PREVIEW: a drawn mix played off air on a copy of the two decks, as an MP3."""
+        key, _player = self._dj_target(request)
+        session = dj.sessions.get(key)
+        if not session:
+            return web.json_response({'error': 'DJ mode is off. Start it first.'}, status=409)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        try:
+            import mixes
+            import subprocess
+            mix = mixes.clean(body.get('mix'))
+            with session.engine.lock:
+                out, inn = session.mix_pair(body)
+            loop = asyncio.get_running_loop()
+            pcm, lead = await loop.run_in_executor(None, dj.preview_mix, out, inn, mix)
+
+            def encode():
+                return subprocess.run(
+                    ['ffmpeg', '-nostdin', '-loglevel', 'error', '-f', 's16le', '-ar', str(dj.SR), '-ac', '2',
+                     '-i', 'pipe:0', '-c:a', 'libmp3lame', '-b:a', '192k', '-f', 'mp3', 'pipe:1'],
+                    input=pcm, capture_output=True, timeout=120).stdout
+            audio = await loop.run_in_executor(None, encode)
+            if not audio:
+                raise RuntimeError('The preview could not be made.')
+        except (ValueError, RuntimeError, TypeError) as error:
+            return web.json_response({'error': str(error)}, status=400)
+        return web.Response(body=audio, content_type='audio/mpeg',
+                            headers={'Cache-Control': 'no-store', 'X-Mix-Lead': f'{lead:.3f}'})
+
+    async def _refill_dj_queue(self, session, count=16):
+        """Autoplay for a Hoffle room's DJ set (dj.refill): when its queue runs low, a shuffled handful of stemmed
+        songs from the library that the set hasn't played and the queue doesn't hold. Real DJ then picks the one
+        that fits best each time, as from any queue. Returns how many were queued."""
+        library = await self._refresh_stems_library()
+        items = session.crate.items()
+        taken = [i.get('query') for i in items] + [i.get('title') for i in items] + sorted(session.played)
+        if getattr(session, 'station', None):
+            plays = await asyncio.to_thread(huddle.played, session.key, 250)
+            heard = [value for play in plays for value in (play.get('url'), play.get('title'))]
+            picks = station_entries(session.station, stems_playlist_entries(library, limit=None), taken, count,
+                                    heard=heard)
+        else:
+            entries = autoplay_entries(stems_playlist_entries(library), getattr(session, 'vibe', 'club'))
+            picks = club.night_entries(entries, taken, count=count)
+        if not picks:
+            return 0
+        await huddle.play_many(session.key, picks, STEMS_PLAYLIST)
+        return len(picks)
+
+    async def _start_club(self, key, vibe=None, mode=None, station=None):
+        """A night in a Hoffle room's club: the booth on air with Real DJ in club
+        mode (or Auto DJ, mixing the queue in order) and stems on, and a
+        shuffled handful of stemmed songs in the room's queue for it to pick
+        from (unless the queue is well stocked already)."""
+        import huddle_voice
+        if not huddle_voice.MANAGER:
+            raise RuntimeError('Huddle voice publishing is not running on the bot.')
+        await huddle.room_state(key)  # KeyError for an unknown room
+        channel_id = huddle.channel_id_from(key)
+        session = await dj.start_huddle(channel_id, auto=True)
+        auto_dj = mode == 'auto'
+        await session.handle({'op': 'auto', 'mode': 'auto' if auto_dj else 'real', 'on': True,
+                              'vibe': vibe if vibe in ('chill', 'club', 'hype') else 'club'})
+        if stems.enabled() and not session.stems_on:
+            session.set_stems(True)
+        if station:
+            # A night to a mood: the station sets the vibe and brings its own songs (no shuffled handful).
+            await session.handle({'op': 'auto', 'station': station})
+            session.station_fresh = False
+            await session.refill_crate()
+            return session
+        room = huddle_voice.MANAGER.players.get(channel_id) or {}
+        queued = [room.get('track')] + list(room.get('queue') or [])
+        queued = [track for track in queued if track]
+        if len(queued) < 8:
+            names = [t.get('pageUrl') or t.get('query') for t in queued] + [t.get('title') for t in queued]
+            picks = club.night_entries(stems_playlist_entries(await self._refresh_stems_library()), names)
+            if picks:
+                await huddle.play_many(key, picks, STEMS_PLAYLIST)
+                session.notice = f'Queued {len(picks)} stemmed songs for tonight'
+            elif not queued:
+                session.notice = f"No stemmed songs yet: queue anything and {'Auto DJ' if auto_dj else 'Real DJ'} will play it"
+        return session
 
     async def api_guild_state(self, request):
         requested = request.match_info.get('guild_id', '')
@@ -1298,6 +1628,64 @@ class WebUI:
         finally:
             await socket.close()
         return socket
+
+    async def api_split_stems(self, request):
+        """Split the playing song or a queued one into stems, without the DJ booth.
+
+        Body: {"target": "current" | "queue", "index": n}. Uses the same queue as
+        the "Stemmed songs" playlist; the song joins that playlist when ready.
+        """
+        if not stems.enabled():
+            return web.json_response({'error': 'Stem separation is not installed on this bot.'}, status=409)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        target = body.get('target') or 'current'
+        requested = request.match_info.get('guild_id', '')
+        if huddle.is_huddle_id(requested):
+            import huddle_voice
+            manager = huddle_voice.MANAGER
+            player = (manager.players.get(huddle.channel_id_from(requested)) if manager else None) or {}
+            if target == 'queue':
+                queue = list(player.get('queue') or [])
+                index = int(body.get('index', -1))
+                track = queue[index] if 0 <= index < len(queue) else None
+            else:
+                track = player.get('track')
+            if not track:
+                return web.json_response({'error': 'That song is no longer there.'}, status=404)
+            name = ' — '.join(x for x in (track.get('title'), track.get('artist')) if x) or 'Unknown'
+            page = track.get('pageUrl') or ''
+            entry = {'title': track.get('title') or 'Unknown',
+                     'url': page or 'spotify:search:' + (track.get('query') or name),
+                     'thumbnail': track.get('thumbnail'), 'source_type': 'huddle'}
+        else:
+            guild, player = self._get_guild_and_player(request)
+            if target == 'queue':
+                queue = list(player.queue)
+                index = int(body.get('index', -1))
+                song = queue[index] if 0 <= index < len(queue) else None
+            else:
+                song = player.current
+            if not song:
+                return web.json_response({'error': 'That song is no longer there.'}, status=404)
+            entry = {'title': song.title, 'url': song.url, 'duration': song.duration,
+                     'source_type': song.source_type,
+                     'thumbnail': _thumbnail_from_url(song.url, song.thumbnail)}
+        if (entry.get('url') or '').startswith(('http://', 'https://')) and not mixer.track_key(entry['url']):
+            return web.json_response({'error': "That song can't be split."}, status=400)
+        queued, ready = request_stems([entry])
+        title = entry['title']
+        if ready:
+            message = f'{title} already has stems.'
+        elif queued:
+            waiting = max(0, _stem_queue.qsize() - 1) if _stem_queue else 0
+            message = (f'Splitting {title} into stems' + (f' after {waiting} other songs' if waiting else '')
+                       + f'. It shows up in {STEMS_PLAYLIST} when it is ready.')
+        else:
+            message = f'Already splitting {title}.'
+        return web.json_response({'message': message})
 
     async def api_action(self, request):
         requested = request.match_info.get('guild_id', '')
@@ -1396,11 +1784,29 @@ class WebUI:
                 cog.save_player_settings(player)
             elif action == 'autoplay':
                 player.autoplay = not player.autoplay
+                if not player.autoplay:
+                    player.radio = None         # the radio rides autoplay
                 if player.autoplay:
                     player.schedule_autoplay_prefetch()
                 else:
                     player.cancel_autoplay_prefetch()
                 cog.save_player_settings(player)
+            elif action == 'radio':
+                raw = str(body.get('station') or 'off')
+                station = None if raw.lower() == 'off' else stations.station_id(raw)
+                cog.set_radio(player, station)
+                if station and body.get('now') and vc and vc.is_connected():
+                    # The web player's ▶ on a station: it plays now, in place of the queue, like a playlist.
+                    player.queue.clear()
+                    player.loop = player.loop_queue = False
+                    player.clear_preloads()
+                    if vc.is_playing() or vc.is_paused():
+                        vc.stop()
+                    else:
+                        await player.play_next()
+                elif station and vc and vc.is_connected() and not vc.is_playing() and not vc.is_paused() \
+                        and not player.queue:
+                    await player.play_next()
             elif action == 'artist_diversity':
                 cog.set_artist_diversity(player, not player.artist_diversity)
             elif action == 'vibe_match':
@@ -1536,6 +1942,27 @@ class WebUI:
             query = (body.get('query') or '').strip()
             if not query:
                 return web.json_response({'error': 'empty query'}, status=400)
+            if albums.album_id(query) or re.search(r'spotify\.com/(?:intl-[a-z]+/)?album/|^spotify:album:', query):
+                # A whole album in album order, as one action (plain /play keeps only the first song).
+                try:
+                    payload, _songs = await self.cog.album_collection(query, self.bot.user)
+                    entries = [{'title': track.get('name') or track['title'],
+                                'url': f"spotify:search:{track['search_query']}",
+                                'artist': ', '.join(track.get('artists') or []),
+                                'thumbnail': track.get('thumbnail'),
+                                'duration': (track['duration_ms'] // 1000) if track.get('duration_ms') else None}
+                               for track in payload['tracks']]
+                    state = await huddle.play_many(
+                        requested, entries, payload['name'], cover=payload.get('cover'),
+                        next_up=bool(body.get('next')))
+                except KeyError:
+                    raise web.HTTPNotFound(text='huddle room not found')
+                except (albums.AlbumError, ValueError) as error:
+                    return web.json_response({'error': str(error)}, status=502)
+                except RuntimeError as error:
+                    return web.json_response({'error': str(error)}, status=502)
+                return web.json_response({
+                    'ok': True, 'added': len(entries), 'first_title': payload['name'], 'state': state})
             try:
                 state = await huddle.play(requested, query)
             except KeyError:
@@ -1565,7 +1992,9 @@ class WebUI:
         requester = self._acting_member(request, guild)
         songs = []
         try:
-            if 'spotify.com' in query or query.startswith('spotify:'):
+            if albums.album_id(query):
+                _album, songs = await cog.album_collection(query, requester)
+            elif 'spotify.com' in query or query.startswith('spotify:'):
                 if 'playlist' in query or 'album' in query:
                     songs, _total = await cog.process_spotify_playlist_fast(query, requester)
                 else:
@@ -1638,7 +2067,9 @@ class WebUI:
         requester = guild.me
         songs = []
         try:
-            if 'spotify.com' in query or query.startswith('spotify:'):
+            if albums.album_id(query):
+                _album, songs = await self.cog.album_collection(query, requester)
+            elif 'spotify.com' in query or query.startswith('spotify:'):
                 if 'playlist' in query or 'album' in query:
                     songs, _total = await self.cog.process_spotify_playlist_fast(
                         query, requester)
@@ -1650,6 +2081,9 @@ class WebUI:
             else:
                 song = await self.bot.loop.run_in_executor(
                     None, self.cog._local_song_for_query, query, requester)
+                if not song:
+                    song = await self.bot.loop.run_in_executor(
+                        None, self.cog._download_for_link, query, requester)
                 if not song:
                     song = await self.cog.process_youtube(query, requester)
                 if song:
@@ -1663,6 +2097,11 @@ class WebUI:
             return web.json_response(
                 {'error': 'No results found for that query.'}, status=404)
 
+        def song_key(url):
+            # Camelot, from AutoMix's analysis: Hoffle's singing voice tunes to it.
+            key = mixer.track_key(url) if url else None
+            return (mixer.cache.get(key) or {}).get('camelot') if key else None
+
         def duration_seconds(value):
             if isinstance(value, (int, float)):
                 return value
@@ -1673,23 +2112,38 @@ class WebUI:
             except (TypeError, ValueError):
                 return None
 
-        return web.json_response({
-            'tracks': [{
+        def download_id(song):
+            if song.source_type == 'local':
+                return huddle.library_video_id(song.url)
+            return self.cog.downloaded_video_id(song.url)
+
+        def described(song, video_id):
+            # A song on our disk goes by its YouTube link: Hoffle never sees the
+            # path, and `library` tells it no stream is needed.
+            link = f'https://www.youtube.com/watch?v={video_id}' if video_id else song.url
+            cover = f'https://i.ytimg.com/vi/{video_id}/hqdefault.jpg' if video_id else None
+            return {
                 'title': song.title,
                 'artist': getattr(song, 'artist', None),
                 'duration': duration_seconds(song.duration),
-                'thumbnail': song.thumbnail,
-                'page_url': song.url,
+                'thumbnail': song.thumbnail or cover,
+                'page_url': link,
                 'source_type': song.source_type,
+                'key': song_key(link),
+                'library': video_id,
                 # Lazy Spotify entries use this form; yt-dlp needs the search
                 # text rather than the pseudo URL.
                 'resolve_query': (
-                    song.url.replace('spotify:search:', '', 1)
-                    if str(song.url).startswith('spotify:search:')
-                    else song.url
+                    link.replace('spotify:search:', '', 1)
+                    if str(link).startswith('spotify:search:')
+                    else link
                 ),
-            } for song in songs[:50]],
-        })
+            }
+
+        songs = songs[:50]
+        # Off the loop: a miss can rescan the library on disk.
+        ids = await self.bot.loop.run_in_executor(None, lambda: [download_id(song) for song in songs])
+        return web.json_response({'tracks': [described(song, video_id) for song, video_id in zip(songs, ids)]})
 
     async def api_lyrics(self, request):
         if huddle.is_huddle_id(request.match_info.get('guild_id', '')):
@@ -1738,13 +2192,18 @@ class WebUI:
         suggestions = await asyncio.get_event_loop().run_in_executor(None, get_autocomplete_suggestions, query)
         return web.json_response(suggestions)
 
-    def _playlist_json(self, guild_id, user_id):
+    def _playlist_json(self, guild_id, user_id, actor=(None, False)):
         """The acting user's playlists (own + guild-shared, own shadows shared)."""
         cog = self.cog
-        guild_data = cog._read_playlists().get(str(guild_id), {})
-        meta = cog._read_playlist_meta().get(str(guild_id), {})
+        all_lists = cog._read_playlists()
+        all_meta = cog._read_playlist_meta()
+        guild_data = all_lists.get(str(guild_id), {})
+        meta = all_meta.get(str(guild_id), {})
         own = guild_data.get('users', {}).get(str(user_id), {}) if user_id else {}
         shared = guild_data.get('shared', {})
+        everywhere = all_lists.get(cog.GLOBAL_GUILD, {}).get('shared', {})
+        hoffle_room = huddle.is_huddle_id(str(guild_id))
+        creators = _playlist_creators(guild_id) if hoffle_room else {}
 
         def track_json(entry):
             return {
@@ -1755,7 +2214,8 @@ class WebUI:
             }
 
         def playlist_json(name, entries, owner_key, is_shared):
-            custom = cog._bucket_for(meta, owner_key).get(name) if meta else None
+            source = all_meta.get(cog.GLOBAL_GUILD, {}) if owner_key == 'global' else meta
+            custom = cog._bucket_for(source, owner_key).get(name) if source else None
             return {
                 'name': name,
                 'count': len(entries),
@@ -1764,10 +2224,13 @@ class WebUI:
                      if _thumbnail_from_url(entry.get('url'), entry.get('thumbnail'))), None),
                 'custom_cover': bool(custom),
                 'shared': is_shared,
+                'everywhere': owner_key == 'global',
+                'can_edit': not hoffle_room or _may_change_playlist(creators, owner_key, name, actor),
                 'tracks': [track_json(entry) for entry in entries[:200]],
             }
 
-        items = {name: playlist_json(name, entries, 'shared', True) for name, entries in shared.items()}
+        items = {name: playlist_json(name, entries, 'global', True) for name, entries in everywhere.items()}
+        items.update({name: playlist_json(name, entries, 'shared', True) for name, entries in shared.items()})
         items.update({name: playlist_json(name, entries, str(user_id), False) for name, entries in own.items()})
         result = [items[name] for name in sorted(items, key=str.lower) if name != STEMS_PLAYLIST]
         stem_entries = stems_playlist_entries(self._stems_library)
@@ -1886,7 +2349,84 @@ class WebUI:
         return web.json_response(data)
 
     async def api_lyrics_search(self, request):
-        """Lyrics for an arbitrary track, so Huddle rooms can show them too."""
+        """Lyrics for an arbitrary track, so Huddle rooms can show them too.
+
+        With ?key= (the track's page URL and query, as many as it has) and stems for
+        that song, the answer also carries "words": per line, when each word is sung
+        (words.py), once Oracle has timed them; until then this asks for them."""
+        response = await self._lyrics_search_answer(request)
+        keys = [mixer.track_key(k) for k in request.query.getall('key', [])[:4]]
+        keys = [k for k in keys if k]
+        if response.status != 200 or not keys:
+            return response
+        try:
+            data = json.loads(response.body)
+            lines = data.get('lines') or []
+            if not lines:
+                return response
+            loop = asyncio.get_running_loop()
+            digest = await loop.run_in_executor(None, stems.lookup, keys)
+            timed = await loop.run_in_executor(None, words.for_lines, digest, lines) if digest else None
+            if not timed:
+                # Another upload's words, shifted onto this one (words.py "twins": found by words-sync, or
+                # borrowed by hand in the player); "words_from" lets the player say so and save a timing.
+                timed = await loop.run_in_executor(None, words.twin_lines, keys, lines)
+                if timed:
+                    data['words_from'] = await loop.run_in_executor(None, words.twin_info, keys)
+            if not timed:
+                if digest:
+                    await loop.run_in_executor(None, words.want, digest, lines, data.get('source'),
+                                               data.get('track'))
+                else:
+                    await loop.run_in_executor(None, words.want_twin, keys, lines, data.get('track'),
+                                               request.query.get('duration'))
+                return response
+            data['words'] = timed
+            return web.json_response(data)
+        except Exception:
+            logger.warning('Could not add timed words to the lyrics', exc_info=True)
+        return response
+
+    async def api_words(self, request):
+        """Borrowing another version's timed words in Hoffle's music player (words.py):
+        {"action": "donors" | "borrow" | "shift" | "confirm" | "clear", "keys": [page URL, query], "lines": [[at, text]],
+         "from": <hash> (borrow), "delta": seconds (shift), "by": who}."""
+        if not self._authorized_admin(request):
+            return web.json_response({'error': 'admin password required'}, status=403)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        keys = [k for k in (mixer.track_key(str(x)) for x in (body.get('keys') or [])[:4] if x) if k]
+        lines = [[float(line[0]) if line[0] is not None else None, str(line[1])[:300]]
+                 for line in (body.get('lines') or [])[:400]
+                 if isinstance(line, (list, tuple)) and len(line) == 2]
+        by = str(body.get('by') or '')[:80] or None
+        action = body.get('action')
+        loop = asyncio.get_running_loop()
+        try:
+            if action == 'donors':
+                found = await loop.run_in_executor(None, words.donors, lines)
+                return web.json_response({'donors': found})
+            if action == 'borrow':
+                timed = await loop.run_in_executor(None, words.borrow, keys, lines, str(body.get('from') or ''), by)
+                info = await loop.run_in_executor(None, words.twin_info, keys)
+                logger.info('Words for %s borrowed from %s by %s', keys, body.get('from'), by)
+                return web.json_response({'words': timed, 'words_from': info})
+            if action == 'shift':
+                shift = await loop.run_in_executor(None, words.reshift, keys, float(body.get('delta') or 0), by)
+                return web.json_response({'shift': shift})
+            if action == 'confirm':
+                await loop.run_in_executor(None, words.confirm, keys, by)
+                return web.json_response({'confirmed': True})
+            if action == 'clear':
+                cleared = await loop.run_in_executor(None, words.unborrow, keys)
+                return web.json_response({'cleared': cleared})
+        except (ValueError, TypeError) as error:
+            return web.json_response({'error': str(error)}, status=400)
+        return web.json_response({'error': 'Unknown action.'}, status=400)
+
+    async def _lyrics_search_answer(self, request):
         query = (request.query.get('q') or '').strip()[:200]
         if not query:
             return web.json_response({'error': 'give a track name'}, status=400)
@@ -1899,8 +2439,51 @@ class WebUI:
         cog = self.cog
         if not cog:
             return web.json_response({'track': None, 'lines': [], 'lyrics': None})
+        started = time.time()
 
-        synced = await cog._fetch_synced_lyrics(query, artist, duration)
+        # Someone in this Hoffle server picked the right lyrics by hand: those win.
+        if self._authorized_admin(request):
+            pick = self._lyrics_pick(cog, request.query.get('pick_scope'), query, artist)
+            if pick:
+                return web.json_response(self._picked_json(pick))
+
+        # Musixmatch spends requests from a small monthly plan, so only Hoffle's
+        # /lyricsnow for the song that is playing asks it (musixmatch=1), and
+        # only Hoffle's master-password session may: dashboard invite links
+        # reach this endpoint too. musixmatch=cached (Hoffle's music player)
+        # reads what Musixmatch already answered and never sends a request.
+        mode = request.query.get('musixmatch')
+        mxm = self.musixmatch() if (mode in ('1', 'cached')
+                                    and self._authorized_admin(request)) else None
+        terms = cog._musixmatch_terms(query, artist) if mxm else None
+        found, checked = None, False
+        if mxm:
+            found, checked = mxm.cached(*terms, duration)
+            if found and found['lines']:
+                return web.json_response(self._musixmatch_json(cog, terms, found))
+
+        if request.query.get('cached_only') == '1':
+            # Hoffle's music player on a new song: only lyrics already saved,
+            # nothing is looked up until someone presses "Search for lyrics".
+            saved = cog._cached_synced_lyrics(query, artist)
+            if saved:
+                return web.json_response({
+                    'track': saved.get('track'),
+                    'artist': saved.get('artist'),
+                    'lines': saved.get('lines') or [],
+                    'synced': True,
+                    'loose': bool(saved.get('loose')),
+                    **_lyrics_source('lrclib', saved.get('track'), saved.get('artist'), saved.get('lrclib_id')),
+                })
+            if found and found.get('lyrics'):
+                return web.json_response(dict(self._musixmatch_json(cog, terms, found),
+                                              musixmatch_checked=checked))
+            return web.json_response({'track': None, 'lines': [], 'lyrics': None,
+                                      'musixmatch_checked': checked})
+
+        # Only Huddle's /lyrics and /lyricsnow call this, so a person is asking:
+        # look again even if the play-time prefetch missed a few minutes ago.
+        synced = await cog._fetch_synced_lyrics(query, artist, duration, fresh=True)
         if synced:
             return web.json_response({
                 'track': synced.get('track'),
@@ -1908,11 +2491,27 @@ class WebUI:
                 'lines': synced.get('lines') or [],
                 'synced': True,
                 'loose': bool(synced.get('loose')),
+                **_lyrics_source('lrclib', synced.get('track'), synced.get('artist'), synced.get('lrclib_id')),
             })
 
+        if mxm and mode == '1' and float(getattr(cog, '_lrclib_failed_at', 0) or 0) >= started:
+            # lrclib did not answer just now: a Musixmatch request could be
+            # spent on a song lrclib has. Say so; asking again soon is free.
+            return web.json_response({'track': None, 'lines': [], 'lyrics': None,
+                                      'lrclib_down': True, 'musixmatch_checked': checked})
+        if mxm and mode == '1':
+            found = await mxm.lookup(*terms, duration)
+            checked = True
+            if found and found['lines']:
+                return web.json_response(self._musixmatch_json(cog, terms, found))
+
         plain = await cog._fetch_lyrics(query, artist, duration)
+        if not plain and found and found.get('lyrics'):
+            return web.json_response(dict(self._musixmatch_json(cog, terms, found),
+                                          musixmatch_checked=checked))
         if not plain:
-            return web.json_response({'track': None, 'lines': [], 'lyrics': None})
+            return web.json_response({'track': None, 'lines': [], 'lyrics': None,
+                                      'musixmatch_checked': checked})
         return web.json_response({
             'track': plain.get('track'),
             'artist': plain.get('artist'),
@@ -1920,6 +2519,395 @@ class WebUI:
             'lyrics': plain.get('lyrics'),
             'synced': False,
             'loose': bool(plain.get('loose')),
+            'musixmatch_checked': checked,
+            **_lyrics_source('lrclib', plain.get('track'), plain.get('artist'), plain.get('lrclib_id')),
+        })
+
+    def _lyrics_pick_path(self, cog, scope, query, artist):
+        track, artist = cog._lyrics_search_context(query, artist)
+        name = os.path.basename(cog._get_lyrics_cache_path(track, artist))
+        return os.path.join(LYRICS_PICKS_DIR, _pick_scope(scope), name)
+
+    def _lyrics_pick(self, cog, scope, query, artist):
+        pick = load_json(self._lyrics_pick_path(cog, scope, query, artist), None, logger)
+        return pick if isinstance(pick, dict) and (pick.get('lines') or pick.get('lyrics')) else None
+
+    @staticmethod
+    def _picked_json(pick):
+        lines = pick.get('lines') or []
+        source = 'musixmatch' if pick.get('source') == 'musixmatch' else 'lrclib'
+        return {
+            'track': pick.get('track'),
+            'artist': pick.get('artist'),
+            'lines': lines,
+            'lyrics': None if lines else pick.get('lyrics'),
+            'synced': bool(lines),
+            'loose': False,
+            'picked': True,
+            **_lyrics_source(source, pick.get('track'), pick.get('artist'), pick.get('lrclib_id')),
+        }
+
+    @staticmethod
+    def _picker_terms(cog, title, artist, text):
+        """What to ask Musixmatch from the picker: "Artist - Song" typed in its
+        search box, else the playing song's own title."""
+        if text and re.search(r'\s[-–—]\s', text):
+            return cog._musixmatch_terms(text, None)
+        return cog._musixmatch_terms(title, artist)
+
+    def _musixmatch_offer(self, cog, terms, duration, found, answered):
+        """The picker's Musixmatch box: what would be asked, and its answer if it has one."""
+        mxm = self.musixmatch()
+        candidate = None
+        if found:
+            words = [text for _, text in found.get('lines') or [] if text and text != '♪'] or [
+                line.strip() for line in (found.get('lyrics') or '').splitlines() if line.strip()]
+            candidate = {
+                'track': found.get('track') or terms[0],
+                'artist': found.get('artist') or terms[1] or '',
+                'duration': int(found['length']) if found.get('length') else None,
+                'synced': bool(found.get('lines')),
+                'snippet': words[:3],
+                'url': _lyrics_source('musixmatch', found.get('track') or terms[0],
+                                      found.get('artist') or terms[1])['source_url'],
+            }
+        return {'track': terms[0], 'artist': terms[1], 'answered': bool(answered),
+                'candidate': candidate, 'left': mxm.left() if mxm.api_key else 0}
+
+    async def api_lyrics_candidates(self, request):
+        """Songs on lrclib that could be the one playing, with a few lines of
+        each, for Hoffle's "Wrong lyrics?" picker. lrclib is free; Musixmatch
+        is never asked here."""
+        if not self._authorized_admin(request):
+            return web.json_response({'error': 'admin password required'}, status=403)
+        cog = self.cog
+        if not cog:
+            return web.json_response({'error': 'The music bot is starting.'}, status=503)
+        title = (request.query.get('title') or '').strip()[:200]
+        artist = (request.query.get('artist') or '').strip()[:120] or None
+        text = (request.query.get('q') or '').strip()[:200]
+        if not text and title:
+            track, who = cog._musixmatch_terms(title, artist)
+            text = f'{who} {track}'.strip() if who else track
+        if not text:
+            return web.json_response({'query': '', 'candidates': []})
+        try:
+            duration = int(float(request.query.get('duration') or 0)) or None
+        except ValueError:
+            duration = None
+        data = await cog._lrclib_search(text)
+        if data is None:
+            return web.json_response({'error': 'lrclib could not be reached. Try again in a moment.'}, status=502)
+
+        def off_length(item):
+            try:
+                return bool(duration) and abs(float(item.get('duration') or 0) - duration) > 15
+            except (TypeError, ValueError):
+                return True
+
+        # lrclib's own order is its relevance; synced ones and ones about as
+        # long as the playing song come first.
+        ranked = sorted(data, key=lambda item: (not item.get('syncedLyrics'), off_length(item)))
+        candidates, seen = [], set()
+        for item in ranked:
+            if not isinstance(item, dict) or not item.get('id'):
+                continue
+            words = [text for _, text in cog._parse_synced_lyrics(item.get('syncedLyrics') or '')]
+            if not words:
+                words = [line.strip() for line in (item.get('plainLyrics') or '').splitlines()]
+            words = [line for line in words if line and line != '♪']
+            if not words:
+                continue
+            key = ((item.get('artistName') or '').casefold(), (item.get('trackName') or '').casefold(),
+                   words[0].casefold(), bool(item.get('syncedLyrics')))
+            if key in seen:      # the same lyrics uploaded again
+                continue
+            seen.add(key)
+            try:
+                length = int(float(item['duration'])) if item.get('duration') else None
+            except (TypeError, ValueError):
+                length = None
+            candidates.append({
+                'id': int(item['id']),
+                'track': item.get('trackName') or '',
+                'artist': cog._format_artist_display(item.get('artistName') or ''),
+                'album': item.get('albumName') or None,
+                'duration': length,
+                'synced': bool(item.get('syncedLyrics')),
+                'snippet': words[:3],
+                'url': f"https://lrclib.net/tracks/{int(item['id'])}",
+            })
+            if len(candidates) >= 5:
+                break
+        terms = self._picker_terms(cog, title, artist, request.query.get('q'))
+        found, answered = self.musixmatch().cached(*terms, duration) if terms[0] else (None, True)
+        return web.json_response({
+            'query': text,
+            'candidates': candidates,
+            'musixmatch': self._musixmatch_offer(cog, terms, duration, found, answered) if terms[0] else None,
+        })
+
+    async def api_lyrics_ask_musixmatch(self, request):
+        """The picker's "Ask Musixmatch": someone asking on purpose, so it may
+        spend one request (never twice for a song: every answer is kept)."""
+        if not self._authorized_admin(request):
+            return web.json_response({'error': 'admin password required'}, status=403)
+        cog = self.cog
+        if not cog:
+            return web.json_response({'error': 'The music bot is starting.'}, status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        title = str(body.get('title') or '').strip()[:200]
+        artist = str(body.get('artist') or '').strip()[:120] or None
+        try:
+            duration = int(float(body.get('duration') or 0)) or None
+        except (TypeError, ValueError):
+            duration = None
+        terms = self._picker_terms(cog, title, artist, str(body.get('q') or '').strip()[:200])
+        if not terms[0]:
+            return web.json_response({'error': 'Which song?'}, status=400)
+        found = await self.musixmatch().lookup(*terms, duration)
+        _found, answered = self.musixmatch().cached(*terms, duration)
+        return web.json_response({'musixmatch': self._musixmatch_offer(cog, terms, duration, found, answered)})
+
+    async def api_lyrics_pick(self, request):
+        """Save (or with no lrclib_id, forget) the lyrics someone picked by hand
+        for a song in one Hoffle server."""
+        if not self._authorized_admin(request):
+            return web.json_response({'error': 'admin password required'}, status=403)
+        cog = self.cog
+        if not cog:
+            return web.json_response({'error': 'The music bot is starting.'}, status=503)
+        try:
+            body = await request.json()
+        except Exception:
+            raise web.HTTPBadRequest(text='invalid json')
+        title = str(body.get('title') or '').strip()[:200]
+        artist = str(body.get('artist') or '').strip()[:120] or None
+        if not title:
+            return web.json_response({'error': 'Which song?'}, status=400)
+        path = self._lyrics_pick_path(cog, body.get('scope'), title, artist)
+        chosen = body.get('musixmatch')
+        if isinstance(chosen, dict) and chosen.get('track'):
+            try:
+                duration = int(float(body.get('duration') or 0)) or None
+            except (TypeError, ValueError):
+                duration = None
+            found, _known = self.musixmatch().cached(
+                str(chosen['track'])[:200], str(chosen.get('artist') or '')[:120] or None, duration)
+            if not found:
+                return web.json_response({'error': 'Ask Musixmatch first.'}, status=409)
+            pick = {
+                'track': found.get('track') or chosen['track'],
+                'artist': found.get('artist') or chosen.get('artist') or '',
+                'lines': found.get('lines') or [],
+                'lyrics': '' if found.get('lines') else found.get('lyrics') or '',
+                'source': 'musixmatch',
+                'picked_by': str(body.get('by') or '')[:80],
+                'picked_at': time.time(),
+            }
+            await asyncio.to_thread(save_json, path, pick, logger)
+            return web.json_response(self._picked_json(pick))
+        if not body.get('lrclib_id'):
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            return web.json_response({'cleared': True})
+        try:
+            lrclib_id = int(body['lrclib_id'])
+        except (TypeError, ValueError):
+            return web.json_response({'error': 'Pick lyrics from the list.'}, status=400)
+        item = await cog._lrclib_get(lrclib_id)
+        if not item:
+            return web.json_response({'error': 'lrclib does not have those lyrics any more.'}, status=404)
+        lines = [list(line) for line in cog._parse_synced_lyrics(item.get('syncedLyrics') or '')]
+        plain = (item.get('plainLyrics') or re.sub(
+            r'^\[\d{1,2}:\d{2}(?:\.\d{1,3})?\]\s*', '', item.get('syncedLyrics') or '', flags=re.MULTILINE)).strip()
+        if not lines and not plain:
+            return web.json_response({'error': 'Those lyrics are empty.'}, status=404)
+        pick = {
+            'track': item.get('trackName') or title,
+            'artist': cog._format_artist_display(item.get('artistName') or ''),
+            'lines': lines,
+            'lyrics': '' if lines else plain,
+            'lrclib_id': lrclib_id,
+            'picked_by': str(body.get('by') or '')[:80],
+            'picked_at': time.time(),
+        }
+        await asyncio.to_thread(save_json, path, pick, logger)
+        return web.json_response(self._picked_json(pick))
+
+    async def api_albums(self, request):
+        """Albums matching a name, for Hoffle's player and this page's search.
+
+        Each carries `url`, a link /play (api_play, api_huddle_resolve) and
+        /api/huddle/album expand to the whole album in album order.  Answers
+        are kept ten minutes."""
+        query = re.sub(r'\s+', ' ', request.query.get('q') or '').strip()[:200]
+        if not query:
+            return web.json_response({'results': []})
+        key = query.casefold()
+        cached = self._album_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 600:
+            return web.json_response({'results': cached[1]})
+        try:
+            # Hoffle shows songs and albums together: a slow catalogue must not hold up the songs.
+            results = await asyncio.wait_for(albums.search_albums(query), timeout=6)
+        except (albums.AlbumError, asyncio.TimeoutError) as error:
+            logger.warning('Album search failed for %r: %s', query, error)
+            return web.json_response(
+                {'error': 'Album search is not answering right now. Try again in a moment.'}, status=502)
+        if len(self._album_cache) > 200:
+            self._album_cache.clear()
+        self._album_cache[key] = (time.monotonic(), results)
+        return web.json_response({'results': results})
+
+    async def api_huddle_album(self, request):
+        """Every song of one album, in album order, as queue placeholders.
+
+        `ref` is a Deezer album link or id ("deezer:<id>"), or a Spotify album
+        link.  Hoffle queues these at once and the bot finds the audio of each
+        as it comes up, like a saved playlist, so a 30-song album costs one
+        request."""
+        ref = (request.query.get('ref') or '').strip()
+        if not ref:
+            return web.json_response({'error': 'empty album'}, status=400)
+        try:
+            payload, songs = await self.cog.album_collection(ref, self.bot.user)
+        except albums.AlbumError as error:
+            logger.warning('Album lookup failed for %r: %s', ref, error)
+            return web.json_response({'error': str(error)}, status=502)
+        except (ValueError, RuntimeError) as error:
+            return web.json_response({'error': str(error)}, status=400)
+        except Exception as error:
+            logger.error('Album lookup failed for %r: %s', ref, error, exc_info=True)
+            return web.json_response({'error': 'Could not load that album.'}, status=500)
+        tracks = [{
+            'title': track.get('name') or track['title'],
+            'artist': ', '.join(track.get('artists') or []),
+            'duration': round(track['duration_ms'] / 1000) if track.get('duration_ms') else None,
+            'thumbnail': track.get('thumbnail'),
+            'query': track['search_query'],
+        } for track in payload['tracks']]
+        return web.json_response({
+            'name': payload['name'],
+            'artist': payload.get('artist') or '',
+            'cover': payload.get('cover'),
+            'year': payload.get('year'),
+            'total': payload['total'],
+            'tracks': tracks,
+        })
+
+    async def api_huddle_search(self, request):
+        """Several YouTube matches for Hoffle's music player search.
+
+        Titles only (a flat search, about a second): Hoffle plays the one that
+        is picked through /api/huddle/resolve, exactly like /play. Answers are
+        kept ten minutes, so going back to a search costs nothing.
+        """
+        query = re.sub(r'\s+', ' ', request.query.get('q') or '').strip()[:200]
+        if not query:
+            return web.json_response({'results': []})
+        key = query.casefold()
+        cached = self._search_cache.get(key)
+        if cached and time.monotonic() - cached[0] < 600:
+            return web.json_response({'results': await self._mark_words(cached[1])})
+        loop = asyncio.get_running_loop()
+        try:
+            data = await loop.run_in_executor(
+                None, lambda: ytdl_playlist.extract_info(f'ytsearch10:{query}', download=False))
+        except Exception as error:
+            logger.warning('Hoffle player search failed for %r: %s', query, error)
+            return web.json_response(
+                {'error': 'Search failed. YouTube may be busy, try again in a moment.'}, status=502)
+        results = []
+        for entry in (data or {}).get('entries') or []:
+            if not entry:
+                continue
+            url = entry.get('webpage_url') or entry.get('url') or ''
+            if not str(url).startswith('http') and entry.get('id'):
+                url = f"https://www.youtube.com/watch?v={entry['id']}"
+            if not str(url).startswith('http'):
+                continue
+            try:
+                duration = int(float(entry.get('duration'))) if entry.get('duration') else None
+            except (TypeError, ValueError):
+                duration = None
+            results.append({
+                'title': entry.get('title') or 'Unknown',
+                'artist': entry.get('channel') or entry.get('uploader') or '',
+                'duration': duration,
+                'thumbnail': _thumbnail_from_url(url),
+                'url': url,
+            })
+        if len(self._search_cache) > 200:
+            self._search_cache.clear()
+        self._search_cache[key] = (time.monotonic(), results)
+        return web.json_response({'results': await self._mark_words(results)})
+
+    async def _mark_words(self, results):
+        """The search results with "words": true on the ones whose lyrics light up word by word (words.py).
+        Worked out on every answer, not cached: Oracle times more songs all the time."""
+        try:
+            have = await asyncio.get_running_loop().run_in_executor(
+                None, words.available, [r['url'] for r in results])
+        except Exception:
+            logger.debug('Could not check for timed words', exc_info=True)
+            return results
+        return [dict(r, words=True) if r['url'] in have else r for r in results]
+
+    def musixmatch(self):
+        if self._musixmatch is None:
+            self._musixmatch = MusixmatchLyrics(
+                DATA_DIR, getattr(config, 'MUSIXMATCH_API_KEY', ''),
+                getattr(config, 'MUSIXMATCH_HOST', 'musixmatch-lyrics-songs.p.rapidapi.com'),
+                monthly_limit=getattr(config, 'MUSIXMATCH_MONTHLY_LIMIT', 300),
+                daily_limit=getattr(config, 'MUSIXMATCH_DAILY_LIMIT', 30),
+                logger=logger)
+        return self._musixmatch
+
+    @staticmethod
+    def _musixmatch_json(cog, terms, found):
+        track, artist = terms
+        matched_track, matched_artist = found.get('track') or '', found.get('artist') or ''
+        loose = bool(matched_track and not cog._is_query_match(track, matched_track)) or bool(
+            artist and matched_artist and not cog._lyrics_artist_matches(artist, matched_artist))
+        data = {
+            'track': matched_track or track,
+            'artist': matched_artist or artist,
+            'lines': found.get('lines') or [],
+            'synced': bool(found.get('lines')),
+            'loose': loose,
+            **_lyrics_source('musixmatch', matched_track or track, matched_artist or artist),
+        }
+        if found.get('lines'):
+            if found.get('version_length'):
+                data['version_length'] = found['version_length']
+        else:
+            data['lyrics'] = found.get('lyrics')
+        return data
+
+    async def api_musixmatch_usage(self, request):
+        """How much of the Musixmatch plan is left (for the owner, read-only)."""
+        mxm = self.musixmatch()
+        usage = mxm.usage()
+        now = time.time()
+        calls = [float(stamp) for stamp in usage.get('calls') or []]
+        return web.json_response({
+            'configured': bool(mxm.api_key),
+            'can_send_now': mxm.left(usage, now),
+            'left_this_month': mxm.budget(usage, now)[0],
+            'left_today': mxm.budget(usage, now)[1],
+            'plan_remaining': usage.get('remaining'),
+            'plan_limit': usage.get('limit'),
+            'plan_resets_at': usage.get('reset_at'),
+            'sent_last_24h': sum(1 for stamp in calls if stamp > now - 86400),
+            'sent_last_30d': sum(1 for stamp in calls if stamp > now - 30 * 86400),
+            'daily_limit': mxm.daily_limit,
+            'blocked_until': usage.get('blocked_until'),
         })
 
     async def api_playlists(self, request):
@@ -1927,7 +2915,8 @@ class WebUI:
         requested = request.match_info.get('guild_id', '')
         if huddle.is_huddle_id(requested):
             user_id = self._get_acting_user_id(request)
-            return web.json_response({'playlists': self._playlist_json(requested, user_id)})
+            actor = self._playlist_actor(request, request.query)
+            return web.json_response({'playlists': self._playlist_json(requested, user_id, actor)})
         guild, _player = self._get_guild_and_player(request)
         user_id = self._get_acting_user_id(request)
         return web.json_response({'playlists': self._playlist_json(guild.id, user_id)})
@@ -1999,8 +2988,13 @@ class WebUI:
         # playlist wherever this user can see it (own first, then shared)
         own_lists = cog._bucket_for(guild_data, owner_key, create=True)
         found_owner = cog.resolve_playlist_owner(data, guild.id, user_id, name)
-        found_lists = cog._bucket_for(guild_data, found_owner) if found_owner else None
+        found_lists = (cog._bucket_for(data.setdefault(cog._guild_for(guild.id, found_owner), {}), found_owner)
+                       if found_owner else None)
         imported_name = None
+        actor = self._playlist_actor(request, body) if is_huddle else (None, False)
+        if (is_huddle and found_owner and action in ('add_song', 'remove_song', 'delete')
+                and not _may_change_playlist(_playlist_creators(guild.id), found_owner, name, actor)):
+            return web.json_response({'error': f'Only an admin or whoever made {name} can change it.'}, status=403)
 
         # The day's stem mixes play and queue like any playlist, and are never edited.
         if name.startswith(stem_mixes.PREFIX):
@@ -2015,7 +3009,7 @@ class WebUI:
             found_lists = {name: stem_mix_entries(mix)}
         # "Stemmed songs" builds itself: it can be played and queued, not edited.
         if name == STEMS_PLAYLIST:
-            if action == 'add_song':
+            if action == 'add_song' and not body.get('by'):
                 if not stems.enabled():
                     return web.json_response({'error': 'Stem separation is off on this server.'}, status=409)
                 songs = await self._search_songs(body, guild)
@@ -2039,7 +3033,7 @@ class WebUI:
                 return web.json_response({
                     'message': message,
                     'imported_name': None,
-                    'playlists': self._playlist_json(guild.id, user_id),
+                    'playlists': self._playlist_json(guild.id, user_id, actor),
                     'state': (await huddle.room_state(requested) if is_huddle
                               else self._guild_state(guild, player)),
                 })
@@ -2086,6 +3080,8 @@ class WebUI:
                 'thumbnail': song.thumbnail,
             } for song in songs]
             cog._write_playlists(data)
+            if is_huddle and actor[0]:
+                await asyncio.to_thread(_save_playlist_creator, guild.id, imported_name, actor[0])
             if payload.get('cover'):
                 meta_data = cog._read_playlist_meta()
                 guild_meta = cog._bucket_for(
@@ -2104,7 +3100,10 @@ class WebUI:
             if found_owner:
                 return web.json_response({'error': f'A playlist named {name} already exists.'}, status=409)
             own_lists[name] = []
-            cog._write_playlists(data)
+            # Off the event loop: these saves fsync, and rooms stutter if it waits.
+            await asyncio.to_thread(cog._write_playlists, data)
+            if is_huddle and actor[0]:
+                await asyncio.to_thread(_save_playlist_creator, guild.id, name, actor[0])
             message = f'Created {name}.'
         elif action == 'save':
             songs = ([player.current] if player.current else []) + list(player.queue)
@@ -2126,10 +3125,15 @@ class WebUI:
         elif action == 'delete':
             if found_lists is None:
                 return web.json_response({'error': f'No playlist named {name}.'}, status=404)
+            if name.rstrip().endswith(' FLAC') or found_owner == 'global':
+                # The AI-planned FLAC playlists stay: their songs are kept split in high quality for them.
+                return web.json_response({'error': f'{name} is protected and cannot be deleted.'}, status=403)
             del found_lists[name]
             cog._write_playlists(data)
+            if is_huddle:
+                await asyncio.to_thread(_save_playlist_creator, guild.id, name, None)
             meta_data = cog._read_playlist_meta()
-            guild_meta = cog._bucket_for(meta_data.setdefault(str(guild.id), {}), found_owner)
+            guild_meta = cog._bucket_for(meta_data.setdefault(cog._guild_for(guild.id, found_owner), {}), found_owner)
             cover_url = guild_meta.pop(name, None)
             if cover_url and cover_url.startswith('/playlist-covers/'):
                 try:
@@ -2145,6 +3149,8 @@ class WebUI:
             songs = await self._search_songs(body, guild)
             if isinstance(songs, web.Response):
                 return songs
+            if len(songs) == 1 and any(entry.get('url') == songs[0].url for entry in entries):
+                return web.json_response({'error': f'{songs[0].title} is already in {name}.'}, status=409)
             room = max(0, 200 - len(entries))
             songs = songs[:room]
             if not songs:
@@ -2156,7 +3162,7 @@ class WebUI:
                 'source_type': song.source_type,
                 'thumbnail': _thumbnail_from_url(song.url, song.thumbnail),
             } for song in songs)
-            cog._write_playlists(data)
+            await asyncio.to_thread(cog._write_playlists, data)
             message = f'Added {len(songs)} song' + ('' if len(songs) == 1 else 's') + f' to {name}.'
         elif action == 'remove_song':
             entries = found_lists.get(name) if found_lists is not None else None
@@ -2242,7 +3248,7 @@ class WebUI:
         return web.json_response({
             'message': message,
             'imported_name': imported_name,
-            'playlists': self._playlist_json(guild.id, user_id),
+            'playlists': self._playlist_json(guild.id, user_id, actor),
             'state': (await huddle.room_state(requested) if is_huddle
                       else self._guild_state(guild, player)),
         })
@@ -2292,7 +3298,8 @@ class WebUI:
         if not save_bytes_atomic(os.path.join(PLAYLIST_COVERS_DIR, filename), image, logger):
             return web.json_response({'error': 'Could not safely store that cover.'}, status=503)
         meta_data = cog._read_playlist_meta()
-        guild_meta = cog._bucket_for(meta_data.setdefault(str(guild.id), {}), found_owner, create=True)
+        guild_meta = cog._bucket_for(meta_data.setdefault(cog._guild_for(guild.id, found_owner), {}), found_owner,
+                                     create=True)
         old_cover = guild_meta.get(name)
         guild_meta[name] = '/playlist-covers/' + filename
         cog._write_playlist_meta(meta_data)
@@ -2324,14 +3331,20 @@ async def start_web_server(bot):
     app.router.add_get('/api/metrics', ui.api_metrics)
     app.router.add_get('/api/admin/state', ui.api_admin_state)
     app.router.add_post('/api/admin/huddle-link', ui.api_admin_huddle_link)
+    app.router.add_post('/api/admin/watch-ticket', ui.api_admin_watch_ticket)
+    app.router.add_post('/api/admin/watch-command', ui.api_admin_watch_command)
     app.router.add_post('/api/admin/update', ui.api_admin_update)
     app.router.add_delete('/api/admin/rooms/{room_id}', ui.api_admin_delete_room)
     app.router.add_get('/api/guilds', ui.api_guilds)
     app.router.add_get('/api/guilds/{guild_id}', ui.api_guild_state)
     app.router.add_get('/api/live', ui.api_live)
     app.router.add_post('/api/guilds/{guild_id}/action', ui.api_action)
+    app.router.add_post('/api/guilds/{guild_id}/stems', ui.api_split_stems)
     app.router.add_post('/api/guilds/{guild_id}/play', ui.api_play)
     app.router.add_post('/api/huddle/resolve', ui.api_huddle_resolve)
+    app.router.add_get('/api/huddle/search', ui.api_huddle_search)
+    app.router.add_get('/api/huddle/album', ui.api_huddle_album)
+    app.router.add_get('/api/albums', ui.api_albums)
     app.router.add_get('/api/guilds/{guild_id}/lyrics', ui.api_lyrics)
     app.router.add_get('/api/guilds/{guild_id}/playlists', ui.api_playlists)
     app.router.add_post('/api/guilds/{guild_id}/playlists', ui.api_playlist_action)
@@ -2342,6 +3355,10 @@ async def start_web_server(bot):
         app.router.add_get('/dj/', ui.dj_page)
         app.router.add_get('/api/guilds/{guild_id}/dj', ui.api_dj_state)
         app.router.add_post('/api/guilds/{guild_id}/dj', ui.api_dj_action)
+        app.router.add_post('/api/guilds/{guild_id}/dj/preview', ui.api_dj_preview)
+        import loops_ui
+        loops_ui.setup(app)          # the loop crate's page: listen to and rate Real DJ's borrowed loops
+        dj.refill = ui._refill_dj_queue
         dj.resolver = _resolve_audio
         dj.fallback_resolver = _resolve_direct
     else:
@@ -2350,6 +3367,11 @@ async def start_web_server(bot):
     asyncio.ensure_future(_warm_top_songs())
     app.router.add_get('/api/autocomplete', ui.api_autocomplete)
     app.router.add_get('/api/lyrics/search', ui.api_lyrics_search)
+    app.router.add_get('/api/lyrics/candidates', ui.api_lyrics_candidates)
+    app.router.add_post('/api/lyrics/pick', ui.api_lyrics_pick)
+    app.router.add_post('/api/words', ui.api_words)
+    app.router.add_post('/api/lyrics/ask-musixmatch', ui.api_lyrics_ask_musixmatch)
+    app.router.add_get('/api/admin/musixmatch', ui.api_musixmatch_usage)
     app.router.add_get('/api/stems/status', ui.api_stems_status)
     app.router.add_get('/api/library/songs', ui.api_library_songs)
     app.router.add_post('/api/library/delete', ui.api_library_delete)
@@ -2381,9 +3403,9 @@ ADMIN_HTML = r"""<!DOCTYPE html>
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(900px 550px at 10% -10%,#382b6844,transparent),var(--bg);color:var(--text);font:14px system-ui,sans-serif}.wrap{max-width:1180px;margin:auto;padding:24px}.top{display:flex;align-items:center;gap:12px;flex-wrap:wrap}.top h1{margin-right:auto}.pill,.nav a{border:1px solid var(--line);background:#111622;color:var(--text);border-radius:999px;padding:9px 13px;text-decoration:none}.pill.ok{color:var(--ok)}.nav{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 22px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px}.card{background:#151925e8;border:1px solid var(--line);border-radius:17px;padding:16px;box-shadow:0 12px 40px #0004}.card h2,.card h3{margin:0 0 10px}.muted{color:var(--muted)}.row{display:flex;align-items:center;justify-content:space-between;gap:14px;border-top:1px solid #ffffff0d;padding:9px 0}.row:first-of-type{border-top:0}input,select,button{background:#0f1420;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:8px}input[type=range]{width:120px}button{cursor:pointer;background:var(--accent);border:0;font-weight:700}.danger-row{margin-top:6px;padding-bottom:0}.danger{background:#2a1219;color:#ffb5c0;border:1px solid #ff647c66}.danger:hover{background:#421622}.login{position:fixed;inset:0;background:#070910ee;display:grid;place-items:center;z-index:5}.login.hidden{display:none}.login .card{width:min(360px,calc(100% - 32px))}.login input{width:100%;margin:12px 0}.empty{padding:20px;color:var(--muted);text-align:center}
 </style></head><body><div class="wrap">
 <div class="top"><h1>🛠️ MusicWatch Admin</h1><span id="health" class="pill">Connecting…</span></div>
-<div class="nav"><a id="dashboardLink">🎵 MusicBot dashboard</a><a href="/watch/">🎬 WatchTogether</a><a href="/watch/reels">📱 ReelsTogether</a></div>
+<div class="nav"><a id="dashboardLink">🎵 MusicBot dashboard</a></div>
 <div id="summary" class="grid"></div><h2>MusicBot servers</h2><div id="music" class="grid"></div>
-<h2>WatchTogether &amp; ReelsTogether rooms</h2><div id="rooms" class="grid"></div></div>
+<h2>Watch Together &amp; Reels Together rooms (Hoffle voice rooms)</h2><div id="rooms" class="grid"></div></div>
 <div id="login" class="login"><div class="card"><h2>Admin password</h2><div class="muted">Use the MusicBot admin password to manage every surface.</div><input id="password" type="password" placeholder="Password" onkeydown="if(event.key==='Enter')signIn()"><button style="width:100%" onclick="signIn()">Open admin</button><div id="error" class="muted" style="margin-top:10px"></div></div></div>
 <script>
 const basePath=location.pathname.replace(/admin\/?$/,'');
@@ -2394,12 +3416,12 @@ async function request(path,opts={}){const r=await fetch(basePath+path,{credenti
 async function signIn(){const password=document.getElementById('password').value;const r=await fetch(basePath+'api/session',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});if(!r.ok){document.getElementById('error').textContent='Wrong password';return}document.getElementById('login').classList.add('hidden');load()}
 function checked(v){return v?'checked':''}
 function musicCard(g){return `<div class="card"><h3>${esc(g.name)}</h3><div class="muted">${g.connected?'🔊 '+esc(g.channel||'Connected'):'Disconnected'} · ${g.current?esc(g.current):'Nothing playing'} · ${g.queue} queued</div><div class="row"><span>Volume <b>${g.volume}%</b></span><input type="range" min="0" max="100" value="${g.volume}" onchange="updateMusic('${g.id}',{volume:+this.value})"></div><div class="row"><span>Smart autoplay</span><input type="checkbox" ${checked(g.autoplay)} onchange="updateMusic('${g.id}',{autoplay:this.checked})"></div><div class="row"><span>Avoid artist streaks</span><input type="checkbox" ${checked(g.artist_diversity)} onchange="updateMusic('${g.id}',{artist_diversity:this.checked})"></div><div class="row"><span>Vibe matching</span><input type="checkbox" ${checked(g.vibe_match)} onchange="updateMusic('${g.id}',{vibe_match:this.checked})"></div><div class="row"><span>AutoMix</span><input type="checkbox" ${checked(g.automix)} onchange="updateMusic('${g.id}',{automix:this.checked})"></div><div class="row"><span>AutoMix blend</span><select onchange="updateMusic('${g.id}',{automix_blend_seconds:+this.value})">${[4,6,8,10,12,15].map(n=>`<option ${n===g.automix_blend_seconds?'selected':''}>${n}</option>`).join('')}</select></div></div>`}
-function roomCard(r){const s=r.settings||{};return `<div class="card"><h3>${r.mode==='reels'?'📱':'🎬'} ${esc(r.name)}</h3><div class="muted">${esc(r.id)} · ${r.active?r.participants+' online · '+r.queued+' queued':'saved settings'}</div><div class="row"><span>Controls</span><select onchange="updateRoom('${esc(r.id)}',{control_policy:this.value})">${['host','moderators','everyone'].map(v=>`<option ${v===s.control_policy?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Skipping</span><select onchange="updateRoom('${esc(r.id)}',{skip_policy:this.value})">${['moderators','vote','everyone'].map(v=>`<option ${v===s.skip_policy?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Vote threshold</span><select onchange="updateRoom('${esc(r.id)}',{vote_threshold:+this.value})">${[.25,.5,.67,1].map(v=>`<option value="${v}" ${v===s.vote_threshold?'selected':''}>${Math.round(v*100)}%</option>`).join('')}</select></div><div class="row"><span>Quality</span><select onchange="updateRoom('${esc(r.id)}',{quality:+this.value})">${[360,480,720,1080].map(v=>`<option ${v===s.quality?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Adblock</span><input type="checkbox" ${checked(s.adblock)} onchange="updateRoom('${esc(r.id)}',{adblock:this.checked})"></div><div class="row"><span>SponsorBlock</span><input type="checkbox" ${checked(s.sponsorblock)} onchange="updateRoom('${esc(r.id)}',{sponsorblock:this.checked})"></div><div class="row danger-row"><span>${r.active?'Closes the active room and revokes its link':'Removes saved room data and revokes its link'}</span><button class="danger" onclick="deleteRoom('${esc(r.id)}')">Delete room</button></div></div>`}
+function roomCard(r){const s=r.settings||{};return `<div class="card"><h3>${r.mode==='reels'?'📱':'🎬'} ${esc(r.name)}</h3><div class="muted">${esc(r.id)} · ${r.active?r.participants+' online · '+r.queued+' queued':'saved settings'}</div><div class="row"><span>Controls</span><select onchange="updateRoom('${esc(r.id)}',{control_policy:this.value})">${['everyone','managers'].map(v=>`<option ${v===s.control_policy?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Skipping</span><select onchange="updateRoom('${esc(r.id)}',{skip_policy:this.value})">${['everyone','vote','managers'].map(v=>`<option ${v===s.skip_policy?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Vote threshold</span><select onchange="updateRoom('${esc(r.id)}',{vote_threshold:+this.value})">${[.25,.5,.67,1].map(v=>`<option value="${v}" ${v===s.vote_threshold?'selected':''}>${Math.round(v*100)}%</option>`).join('')}</select></div><div class="row"><span>Quality</span><select onchange="updateRoom('${esc(r.id)}',{quality:+this.value})">${[360,480,720,1080].map(v=>`<option ${v===s.quality?'selected':''}>${v}</option>`).join('')}</select></div><div class="row"><span>Adblock</span><input type="checkbox" ${checked(s.adblock)} onchange="updateRoom('${esc(r.id)}',{adblock:this.checked})"></div><div class="row"><span>SponsorBlock</span><input type="checkbox" ${checked(s.sponsorblock)} onchange="updateRoom('${esc(r.id)}',{sponsorblock:this.checked})"></div><div class="row danger-row"><span>${r.active?'Closes the active room and forgets its settings':'Forgets its settings, playlists and Reels feed'}</span><button class="danger" onclick="deleteRoom('${esc(r.id)}')">Delete room</button></div></div>`}
 function render(d){latestRooms=d.rooms;document.getElementById('health').textContent=d.ready?'● Bot healthy':'● Bot not ready';document.getElementById('health').classList.toggle('ok',d.ready);document.getElementById('summary').innerHTML=`<div class="card"><h3>Runtime</h3><div class="row"><span>Active rooms</span><b>${d.runtime.rooms}</b></div><div class="row"><span>Participants</span><b>${d.runtime.participants}</b></div><div class="row"><span>Background tasks</span><b>${d.runtime.background_tasks}</b></div></div>`;document.getElementById('music').innerHTML=d.music.length?d.music.map(musicCard).join(''):'<div class="card empty">No Discord servers</div>';document.getElementById('rooms').innerHTML=d.rooms.length?d.rooms.map(roomCard).join(''):'<div class="card empty">No WatchTogether or ReelsTogether rooms have been created yet.</div>'}
 async function load(){try{render(await request('api/admin/state'));document.getElementById('login').classList.add('hidden')}catch(e){if(e.message==='auth')document.getElementById('login').classList.remove('hidden')}}
 async function updateMusic(id,changes){render(await request('api/admin/update',{method:'POST',body:JSON.stringify({target:'music',guild_id:id,...changes})}))}
 async function updateRoom(id,changes){render(await request('api/admin/update',{method:'POST',body:JSON.stringify({target:'room',room_id:id,...changes})}))}
-async function deleteRoom(id){const room=latestRooms.find(r=>r.id===id);if(!room)return;const warning=room.active?' This room is active; everyone inside will be disconnected.':'';if(!confirm(`Delete “${room.name}”?${warning}\n\nIts saved settings, playlists, Reels profile, and every existing room link will be permanently removed.`))return;try{render(await request(`api/admin/rooms/${encodeURIComponent(id)}`,{method:'DELETE'}))}catch(e){alert(e.message)}}
+async function deleteRoom(id){const room=latestRooms.find(r=>r.id===id);if(!room)return;const warning=room.active?' This room is active; everyone inside will be disconnected.':'';if(!confirm(`Delete “${room.name}”?${warning}\n\nIts saved settings, playlists, moderators and Reels feed will be permanently removed.`))return;try{render(await request(`api/admin/rooms/${encodeURIComponent(id)}`,{method:'DELETE'}))}catch(e){alert(e.message)}}
 load();setInterval(load,10000);
 </script></body></html>"""
 
@@ -2477,6 +3499,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   body[data-theme="vinyl-classic"] .card { box-shadow: inset 0 1px 0 rgba(255,235,200,.05), 0 2px 8px rgba(0,0,0,.4); }
   .np { display: flex; gap: 16px; align-items: center; }
   .np img { width: 110px; height: 82px; object-fit: cover; border-radius: 8px; background: var(--panel2); }
+  .stem-split { margin-top: 8px; padding: 4px 10px; font-size: 12px; }
   .np .title { font-size: 17px; font-weight: 600; margin-bottom: 4px; }
   .np .sub { color: var(--muted); font-size: 13px; }
   .bar { height: 6px; background: var(--panel2); border-radius: 3px; margin: 10px 0 4px; overflow: hidden; cursor: pointer; }
@@ -2498,6 +3521,12 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .addrow input[type=text] { flex: 1; background: var(--panel2); border: 1px solid var(--border);
       color: var(--text); border-radius: 8px; padding: 10px 12px; font-size: 14px; }
   .addrow input[type=text]:focus { outline: 1px solid var(--accent); }
+  .albums { margin-top: 10px; display: grid; gap: 6px; }
+  .album { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; background: var(--panel2); }
+  .album img, .album .nocover { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; flex: none; background: var(--border); }
+  .album .meta { flex: 1; min-width: 0; }
+  .album .meta b, .album .meta span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .album .meta span { color: var(--muted); font-size: 12px; }
   .qhead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
   .qhead h2 { font-size: 15px; margin: 0; }
   .section-actions { display:flex; align-items:center; gap:5px; }
@@ -2509,6 +3538,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .setting .setting-title { font-size: 14px; font-weight: 600; }
   .setting .setting-desc { color: var(--muted); font-size: 12px; margin-top: 3px; }
   .setting button { min-width: 82px; }
+  .setting.radio-setting { flex-wrap: wrap; }
+  .radio-moods { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+  .setting .radio-moods button { min-width: 0; padding: 6px 10px; font-size: 12px; }
   .setting select { min-width: 110px; max-width: 170px; background: var(--panel2);
                     color: var(--text); border: 1px solid var(--border);
                     border-radius: 8px; padding: 8px; }
@@ -2568,6 +3600,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     -webkit-backdrop-filter: blur(26px) saturate(1.35); backdrop-filter: blur(26px) saturate(1.35);
   }
   .playlist-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(190px,1fr)); gap: 14px; }
+  .station-head { margin: 4px 0 10px; } .station-head h3 { margin: 0 0 2px; font-size: 16px; }
+  .station-head p { margin: 0; color: var(--muted); font-size: 13px; }
+  .station-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(230px,1fr)); gap: 10px; margin-bottom: 22px; }
+  .station-card { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 14px;
+    background: color-mix(in srgb, var(--text) 4%, transparent); border: 1px solid color-mix(in srgb, var(--text) 10%, transparent); }
+  .station-card.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .station-emoji { font-size: 28px; width: 44px; height: 44px; display: grid; place-items: center;
+    border-radius: 12px; background: color-mix(in srgb, var(--text) 7%, transparent); flex: none; }
+  .station-text { flex: 1; min-width: 0; } .station-text .playlist-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .station-live { color: var(--accent); font-weight: 600; }
+  .station-card button { flex: none; }
   .playlist-card { min-width: 0; padding: 12px; border-radius: 18px; background: var(--panel2);
                    border: 1px solid var(--border2); transition: transform .2s, border-color .2s; }
   .playlist-card:hover { transform: translateY(-3px); border-color: var(--accent); }
@@ -2972,6 +4015,17 @@ function renderViewNav() {
   if (settingsBtn) settingsBtn.style.display = activeView === 'player' ? '' : 'none';
 }
 
+function radioSettingHTML(s) {
+  const moods = (s.radio_stations || []).filter(m => m.songs);
+  if (!moods.length) return '';
+  const on = moods.find(m => m.id === s.radio);
+  return `<div class="setting radio-setting">
+      <div class="setting-text"><div class="setting-title">📻 Mood radio${on ? ': ' + esc(on.emoji + ' ' + on.label) : ''}</div>
+        <div class="setting-desc">Endless songs from the library that fit a mood, one after another when the queue runs out. No repeats until the station has played them all.</div></div>
+      <div class="radio-moods">${moods.map(m => `<button class="${m.id === s.radio ? 'toggled' : ''}" title="${m.songs} songs" onclick="act('radio',{station:'${m.id === s.radio ? 'off' : m.id}'})">${esc(m.emoji + ' ' + m.label)}</button>`).join('')}${on ? `<button onclick="act('radio',{station:'off'})">Off</button>` : ''}</div>
+    </div>`;
+}
+
 function playerControlsHTML(s) {
   const current = s.current;
   return `<div class="controls">
@@ -2990,6 +4044,23 @@ function playerControlsHTML(s) {
     <div class="vol">🔊 <input type="range" min="0" max="100" value="${s.volume}" onchange="act('volume',{level:+this.value})"><span>${s.volume}%</span></div>
     <div class="bottom-progress" onclick="seekProgress(event)"><div id="bottomPbar"></div></div>
   </div>`;
+}
+
+// The DJ's mood stations: not playlists but endless radios. ▶ plays one now (in place of the queue); it then
+// goes through every song of the mood in a shuffled order, and shuffles again for the next lap.
+function stationCardsHTML() {
+  const moods = ((state && state.radio_stations) || []).filter(m => m.songs);
+  if (!moods.length) return '';
+  const on = state.radio;
+  return `<div class="station-head"><h3>📻 Stations</h3><p>Endless mood radio: every song of the mood, shuffled, then shuffled again.</p></div>
+    <div class="station-grid">${moods.map(m => `<article class="station-card${m.id === on ? ' on' : ''}">
+      <div class="station-emoji" aria-hidden="true">${esc(m.emoji)}</div>
+      <div class="station-text"><div class="playlist-name">${esc(m.label)}</div>
+        <div class="playlist-meta">${m.id === on ? '<span class="station-live">● On air</span> · ' : ''}${m.songs} songs · endless</div></div>
+      ${m.id === on
+        ? `<button onclick="act('radio',{station:'off'})" title="Stop the radio (the song playing finishes)">■ Stop</button>`
+        : `<button class="primary" onclick="act('radio',{station:'${m.id}',now:true});toast('📻 ${esc(m.label)} radio')" title="Play this station now, in place of the queue">▶ Play</button>`}
+    </article>`).join('')}</div>`;
 }
 
 function playlistCardsHTML() {
@@ -3033,6 +4104,7 @@ function renderPlaylistPage() {
       <button class="primary" onclick="createPlaylist()">＋ Create</button></div>
       <div class="spotify-import"><input id="spotifyImportUrl" placeholder="Spotify playlist or album link" aria-label="Spotify playlist or album link" onkeydown="if(event.key==='Enter')importSpotifyPlaylist()">
       <button id="spotifyImportBtn" onclick="importSpotifyPlaylist()">♫ Import Spotify</button></div></div></div>
+      ${stationCardsHTML()}
       <div class="playlist-grid">${playlistCardsHTML()}</div></section>`;
   } else {
     const cover = playlist.cover ? `style="background-image:url('${cssUrl(mediaUrl(playlist.cover))}')"` : '';
@@ -3560,6 +4632,7 @@ function render() {
         <div class="sub">requested by ${esc(c.requester)}${s.channel ? ' • 🔊 ' + esc(s.channel) : ''}${s.is_247 ? ' • 🔄 24/7' : ''}</div>
         ${c.autoplay_reason ? `<div class="sub" title="${esc(c.autoplay_reason)}">🧭 ${esc(c.autoplay_reason)}</div>` : ''}
         <div class="times"><span id="pos"></span><span>${esc(c.duration)}</span></div>
+        ${s.stems_available ? `<button class="stem-split" title="Split this song into drums, bass, vocals and the rest (no DJ booth needed)" onclick="splitStems('current')">✂ Stems</button>` : ''}
       </div>`;
     } else {
       html += `<div class="empty">${s.connected ? 'No record on the platter — add a song below.' : 'Not in a voice channel. Use /join in Discord.'}</div>`;
@@ -3575,6 +4648,7 @@ function render() {
         ${c.autoplay_reason ? `<div class="sub" title="${esc(c.autoplay_reason)}">🧭 ${esc(c.autoplay_reason)}</div>` : ''}
         <div class="bar" onclick="seekProgress(event)"><div id="pbar"></div></div>
         <div class="times"><span id="pos"></span><span>${esc(c.duration)}</span></div>
+        ${s.stems_available ? `<button class="stem-split" title="Split this song into drums, bass, vocals and the rest (no DJ booth needed)" onclick="splitStems('current')">✂ Stems</button>` : ''}
       </div></div>`;
   } else {
     html += `<div class="empty">${s.connected ? 'Nothing playing — add a song below.' : 'Not in a voice channel. Use /join in Discord.'}</div>`;
@@ -3587,7 +4661,8 @@ function render() {
       <datalist id="suggestions"></datalist>
       <button class="primary" onclick="addSong(false)">Add</button>
       <button onclick="addSong(true)">Play next</button>
-    </div></div>`;
+      <button onclick="findAlbums()" title="Search albums by name and add a whole one">💿 Albums</button>
+    </div>${albumPanelHTML()}</div>`;
 
   const settingsHtml = `<div class="card" id="settingsPanel"><div class="qhead"><h2>⚙️ All settings</h2>
       <button onclick="toggleSettings()" aria-label="Close settings">✕ Close</button></div>
@@ -3606,6 +4681,7 @@ function render() {
         <option value="queue" ${s.loop==='queue'?'selected':''}>Queue</option>
       </select>
     </div>
+    ${radioSettingHTML(s)}
     <div class="setting">
       <div class="setting-text"><div class="setting-title">Smart Autoplay</div>
         <div class="setting-desc">Keep playing related music when the queue runs out.</div></div>
@@ -3691,6 +4767,7 @@ function render() {
       `<div class="qitem" draggable="true" data-queue-index="${i}" ondragstart="queueDragStart(event,${i})" ondragover="queueDragOver(event)" ondragleave="this.classList.remove('drag-over')" ondrop="queueDrop(event,${i})" ondragend="queueDragEnd()"><span class="n" title="Drag to reorder">☷ ${i + 1}.</span><span class="t">${esc(q.title)}</span>` +
       `<span class="d">${esc(q.duration)}</span><span class="btns">` +
       `<button title="Play now" onclick="act('skipto',{index:${i}})">▶</button>` +
+      (s.stems_available ? `<button title="Split into stems" aria-label="Split ${esc(q.title)} into stems" onclick="splitStems('queue',${i})">✂</button>` : '') +
       `<button title="Move up" aria-label="Move ${esc(q.title)} up" onclick="moveQueue(${i},${i-1})">↑</button>` +
       `<button title="Move down" aria-label="Move ${esc(q.title)} down" onclick="moveQueue(${i},${i+1})">↓</button>` +
       `<button title="Remove" onclick="act('remove',{index:${i}})">✖</button></span></div>`).join('');
@@ -3774,6 +4851,59 @@ async function act(action, extra) {
     state = await api(basePath + 'api/guilds/' + selected + '/action',
       {method: 'POST', body: JSON.stringify(Object.assign({action}, extra || {}))});
     lastStateAt = Date.now();
+    render();
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+// Split a song into stems (drums, bass, vocals, rest) without the DJ booth.
+async function splitStems(target, index) {
+  try {
+    const res = await api(basePath + 'api/guilds/' + selected + '/stems',
+      {method: 'POST', body: JSON.stringify({target, index})});
+    toast('✂ ' + res.message);
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+// Albums found by name (api/albums): "Add album" queues every song in album order.
+let albumHits = null;
+
+async function findAlbums() {
+  const input = document.getElementById('q');
+  const query = input ? input.value.trim() : '';
+  if (!query) return;
+  toast('⏳ Searching albums…');
+  try {
+    const res = await api(basePath + 'api/albums?q=' + encodeURIComponent(query));
+    albumHits = res.results || [];
+    if (!albumHits.length) toast('No album found for “' + query + '”');
+    render();
+  } catch (e) { toast('❌ ' + e.message); }
+}
+
+function albumPanelHTML() {
+  if (!albumHits || !albumHits.length) return '';
+  return `<div class="albums">` + albumHits.map((a, i) => {
+    const info = [a.artist, a.year, a.tracks ? a.tracks + ' songs' : ''].filter(Boolean).join(' · ');
+    return `<div class="album">${a.cover ? `<img src="${esc(mediaUrl(a.cover))}" alt="" loading="lazy">` : '<span class="nocover"></span>'}
+      <div class="meta"><b>${esc(a.title)}</b><span>${esc(info)}</span></div>
+      <button class="primary" onclick="addAlbum(${i}, false)">Add album</button>
+      <button onclick="addAlbum(${i}, true)" title="Play the whole album next, in order">Next</button>
+    </div>`;
+  }).join('') + `<button onclick="albumHits=null;render()">Close albums</button></div>`;
+}
+
+async function addAlbum(index, playNext) {
+  const album = albumHits && albumHits[index];
+  if (!album) return;
+  toast('⏳ Adding ' + album.title + '…');
+  try {
+    const res = await api(basePath + 'api/guilds/' + selected + '/play',
+      {method: 'POST', body: JSON.stringify({query: album.url, next: playNext})});
+    const count = res.added || (album.tracks || 0);
+    toast(res.started ? '▶️ Playing album: ' + album.title
+        : '✅ Added album ' + album.title + (count ? ' (' + count + ' songs)' : ''));
+    if (res.state) { state = res.state; lastStateAt = Date.now(); }
+    albumHits = null;
     render();
   } catch (e) { toast('❌ ' + e.message); }
 }
