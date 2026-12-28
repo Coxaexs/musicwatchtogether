@@ -68,6 +68,7 @@ def reload():
         _plans.update(tried=False, songs={}, mtime=None, checked=0.0)
         _structure.update(songs={}, mtime=None, checked=0.0)
         _sound.update(index=None, emb=None, mtime=None, checked=0.0)
+        _reviews.update(data={}, mtime=None, checked=0.0)
 
 
 def _load_plans():
